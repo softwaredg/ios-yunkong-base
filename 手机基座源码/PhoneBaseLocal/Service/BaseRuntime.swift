@@ -148,12 +148,9 @@ final class BaseRuntime {
             self?.publisher.applyDefaultsFromSettings()
             self?.notify("内存护栏恢复 · 允许升画质")
         }
-        MemoryGuard.shared.start()
-        // start() 之后再同步两端 trim 标记（看门狗拉起后继续有效档封顶）
-        if MemoryGuard.shared.trimmedForPressure {
-            VideoSettingsStore.shared.setPressureTrimmed(true)
-        } else if VideoSettingsStore.shared.isPressureTrimmed {
-            MemoryGuard.shared.setTrimmedForPressure(true)
+        // 护栏只在本进程听口时开；交回 Helper 后主进程若不停会误杀后台 UI（一夜两轮硬重启）
+        publisher.onVideoClientsChanged = { [weak self] n in
+            self?.syncCaptureToClientCount(n)
         }
         syncCaptureRateFromSettings()
         startMemMetricsTimer()
@@ -206,7 +203,27 @@ final class BaseRuntime {
         malloc_zone_pressure_relief(nil, 0)
         URLCache.shared.removeAllCachedResponses()
         notify("releaseUnusedMemory · \(reason) footprint=\(MemoryGuard.physFootprint())")
-        if isRunning {
+        // 无观众不采：避免 trim 后又把空转采集拉起来
+        if isRunning, publisher.sessionCounts.clients > 0 {
+            syncCaptureRateFromSettings()
+            capture.start()
+            setStreamingActive(true)
+            capture.requestForceFrame()
+            publisher.requestKeyframe()
+        }
+    }
+
+    private func syncCaptureToClientCount(_ n: Int) {
+        guard isRunning else { return }
+        if n <= 0 {
+            if capture.isActive {
+                capture.stop(releasePool: true)
+                setStreamingActive(false)
+                AppRunLog.shared.append("无视频客户端 · 已停采集")
+            }
+            return
+        }
+        if !capture.isActive {
             syncCaptureRateFromSettings()
             capture.start()
             setStreamingActive(true)
@@ -447,15 +464,18 @@ final class BaseRuntime {
         do {
             try startListeners()
             syncCaptureRateFromSettings()
-            capture.start()
             isRunning = true
+            MemoryGuard.shared.start()
+            if MemoryGuard.shared.trimmedForPressure {
+                VideoSettingsStore.shared.setPressureTrimmed(true)
+            } else if VideoSettingsStore.shared.isPressureTrimmed {
+                MemoryGuard.shared.setTrimmedForPressure(true)
+            }
             BackgroundKeepAlive.shared.start()
-            setStreamingActive(true)
+            setStreamingActive(false)
             if notifyStatus {
                 notify(startupMessage(retired: retired.killed, extra: nil))
             }
-            capture.requestForceFrame()
-            publisher.requestKeyframe()
             startOrientationWatch()
             return true
         } catch {
@@ -465,15 +485,18 @@ final class BaseRuntime {
             do {
                 try startListeners()
                 syncCaptureRateFromSettings()
-                capture.start()
                 isRunning = true
+                MemoryGuard.shared.start()
+                if MemoryGuard.shared.trimmedForPressure {
+                    VideoSettingsStore.shared.setPressureTrimmed(true)
+                } else if VideoSettingsStore.shared.isPressureTrimmed {
+                    MemoryGuard.shared.setTrimmedForPressure(true)
+                }
                 BackgroundKeepAlive.shared.start()
-                setStreamingActive(true)
+                setStreamingActive(false)
                 if notifyStatus {
                     notify(startupMessage(retired: retired.killed + freed.killed, extra: "二次清理后启动 ✓"))
                 }
-                capture.requestForceFrame()
-                publisher.requestKeyframe()
                 startOrientationWatch()
                 return true
             } catch {
@@ -488,12 +511,13 @@ final class BaseRuntime {
     func stop() {
         guard isRunning else { return }
         stopOrientationWatch()
-        capture.stop()
+        capture.stop(releasePool: true)
         publisher.detachAll()
         controlHub.detachAll()
         server.stop()
         usbServer.stop()
         isRunning = false
+        MemoryGuard.shared.stop()
         BackgroundKeepAlive.shared.stop()
         notify("服务已停止")
     }

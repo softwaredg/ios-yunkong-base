@@ -18,6 +18,8 @@ final class FramePublisher {
     private var inputRateWindowStart: CFAbsoluteTime = 0
     private var inputRateCount: Int = 0
     var onTimestampUs: ((UInt64) -> Void)?
+    /// 视频客户端数变化（含归零），供 Runtime 启停采集
+    var onVideoClientsChanged: ((Int) -> Void)?
 
     /// 兼容 info.encoder；tryLock 避免与 encode 死锁堵死 /api/info
     var encoderStats: [String: Any] {
@@ -125,8 +127,10 @@ final class FramePublisher {
         clients.append(client)
         let lane = ensureLaneLocked(p)
         refreshSessionSnapLocked()
+        let n = clients.count
         let cfg = lane?.lastConfig
         lock.unlock()
+        onVideoClientsChanged?(n)
 
         lane?.startIfNeeded()
         session.sendText(#"{"type":"publisher","online":true}"#)
@@ -140,12 +144,15 @@ final class FramePublisher {
         session.onClose = { [weak self, weak session] in
             guard let self, let session else { return }
             var stopped: [Lane] = []
+            var left = 0
             self.lock.lock()
             self.clients.removeAll { $0.session === session }
             stopped = self.pruneLanesLocked()
             self.refreshSessionSnapLocked()
+            left = self.clients.count
             self.lock.unlock()
             stopped.forEach { $0.encoder.stop() }
+            self.onVideoClientsChanged?(left)
         }
     }
 
@@ -159,6 +166,7 @@ final class FramePublisher {
         lock.unlock()
         copy.forEach { $0.session.close() }
         oldLanes.forEach { $0.encoder.stop() }
+        onVideoClientsChanged?(0)
     }
 
     func setPublisherOnline(_ online: Bool) {
