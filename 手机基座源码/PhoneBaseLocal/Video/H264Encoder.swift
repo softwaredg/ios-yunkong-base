@@ -190,36 +190,25 @@ final class H264Encoder {
     private func openSessionLocked() {
         closeSessionLocked()
         var sess: VTCompressionSession?
-        // 优先硬编：软编在 SE 全分辨率会卡在 ~20fps，大窗到不了 30
-        let spec = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
-        ] as CFDictionary
-        var status = VTCompressionSessionCreate(
+        // iOS 17.4+ 可显式要硬编；低版本传 nil（设备上 VT 仍优先硬编）
+        var encoderSpec: CFDictionary?
+        if #available(iOS 17.4, *) {
+            encoderSpec = [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+            ] as CFDictionary
+        }
+        let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
             codecType: kCMVideoCodecType_H264,
-            encoderSpecification: spec,
+            encoderSpecification: encoderSpec,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: compressionCallback,
             refcon: Unmanaged.passUnretained(self).toOpaque(),
             compressionSessionOut: &sess
         )
-        if status != noErr || sess == nil {
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: width,
-                height: height,
-                codecType: kCMVideoCodecType_H264,
-                encoderSpecification: nil,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: nil,
-                outputCallback: compressionCallback,
-                refcon: Unmanaged.passUnretained(self).toOpaque(),
-                compressionSessionOut: &sess
-            )
-        }
         guard status == noErr, let sess else {
             lastEncodeStatus = status
             ready = false
