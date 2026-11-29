@@ -67,8 +67,25 @@ enum HelperLauncher {
                 $0.pid != getpid() && isHelperName($0.name)
             }
             if siblings.count > 1 {
-                NSLog("[HelperLauncher] %d helpers → cull & respawn", siblings.count)
-                AppRunLog.shared.append("发现 \(siblings.count) 只 Helper，清掉重拉（防旧进程拉主 UI）")
+                // 留最新一只（多半在听口），只杀其余——全杀重拉会闪断大窗/墙
+                let keep = siblings.map(\.pid).max() ?? 0
+                var culled = 0
+                for p in siblings where p.pid != keep {
+                    kill(p.pid, SIGTERM)
+                    usleep(50_000)
+                    kill(p.pid, SIGKILL)
+                    culled += 1
+                }
+                usleep(150_000)
+                if tipaHealthy(expectVersion: healthyExpect) {
+                    NSLog("[HelperLauncher] culled %d extras keep=%d", culled, keep)
+                    AppRunLog.shared.append(
+                        "发现 \(siblings.count) 只 Helper，清掉 \(culled) 只多余（保留 pid=\(keep)）"
+                    )
+                    return true
+                }
+                NSLog("[HelperLauncher] %d helpers → listen lost, respawn", siblings.count)
+                AppRunLog.shared.append("发现 \(siblings.count) 只 Helper，听口已断，清掉重拉")
                 terminateHelpers(except: getpid())
                 return spawnHelper(
                     postUpdate: postUpdate,
