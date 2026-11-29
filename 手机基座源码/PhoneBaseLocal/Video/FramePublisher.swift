@@ -80,8 +80,8 @@ final class FramePublisher {
         let encoder: H264Encoder
         var lastConfig: Data?
         var lastEmitSerial: Int64 = 0
-        /// 比例攒帧：采集略高于设定时，用时间间隙会隔帧掉到一半（37Hz→~20）
-        var emitAccum: Double = 0
+        /// 墙钟限帧（不用 measuredInputHz：低估时会每帧都出 → ~采集帧率）
+        var lastEmitAt: CFAbsoluteTime = 0
         private(set) var started = false
         weak var owner: FramePublisher?
 
@@ -213,14 +213,12 @@ final class FramePublisher {
                 let existed = lanes[key] != nil
                 guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
                 if !existed { toStart.append(lane) }
-                // 每采一帧加 encodeFps/sourceHz；满 1 出一帧 → 长期等于设定 fps
                 let fps = max(5, lane.profile.frameRate)
-                let src = measuredInputHz > 1 ? measuredInputHz : Double(fps)
-                lane.emitAccum += Double(fps) / src
-                let due = lane.lastEmitSerial == 0 || lane.emitAccum >= 1.0
+                let minGap = 1.0 / Double(fps)
+                let now = CFAbsoluteTimeGetCurrent()
+                let due = lane.lastEmitAt == 0 || (now - lane.lastEmitAt) >= minGap
                 if due {
-                    if lane.emitAccum >= 1.0 { lane.emitAccum -= 1.0 }
-                    else { lane.emitAccum = 0 }
+                    lane.lastEmitAt = now
                     lane.lastEmitSerial = serial
                     work.append(lane)
                 }

@@ -83,11 +83,12 @@ final class H264Encoder {
         }
     }
 
-    /// RealTime 易吃不满；Average 1.5× + 峰值 2×（相对 avg），贴近设定又不猛冲
+    /// Average = 设定值；峰值 1.5×（bytes/s），避免 HUD 长期顶在 1.5× 设定
     private func applyBitrateLocked(_ sess: VTCompressionSession, bitrateBps: Int) {
-        let avg = bitrateBps + bitrateBps / 2
+        let avg = max(400_000, bitrateBps)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: avg as CFNumber)
-        let limits: [NSNumber] = [NSNumber(value: avg / 4), NSNumber(value: 1)]
+        let peakBytes = max(avg / 8, (avg + avg / 2) / 8)
+        let limits: [NSNumber] = [NSNumber(value: peakBytes), NSNumber(value: 1)]
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 
@@ -224,7 +225,7 @@ final class H264Encoder {
         ready = true
         NSLog(
             "[H264] encoder ready %dx%d br=%d avg=%d fps=%d gop=1s peak=%dB/1s",
-            width, height, bitrateBps, bitrateBps + bitrateBps / 2, frameRate, (bitrateBps + bitrateBps / 2) / 4
+            width, height, bitrateBps, bitrateBps, frameRate, (bitrateBps + bitrateBps / 2) / 8
         )
     }
 
