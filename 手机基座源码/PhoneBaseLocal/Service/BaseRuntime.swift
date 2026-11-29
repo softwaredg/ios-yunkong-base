@@ -177,6 +177,10 @@ final class BaseRuntime {
         AppRunLog.shared.append(
             "mem · footprint=\(fp) clients=\(counts.clients) lanes=\(counts.lanes) poolBusy=\(capture.poolBusySkips)"
         )
+        // 长连慢爬：有观众时轻施压，促 IOSurface/malloc 页回落（不拆 VT）
+        if counts.clients > 0 {
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     /// 样板 trimmedForPressure：只压有效档一次，不刷 soft 日志。
@@ -199,6 +203,7 @@ final class BaseRuntime {
         capture.stop(releasePool: true)
         capture.releasePixelBufferPool()
         publisher.discardPendingFrames()
+        PixelBufferScaler.releasePools()
         publisher.recycleEncoder(reason: "releaseUnused-\(reason)")
         malloc_zone_pressure_relief(nil, 0)
         URLCache.shared.removeAllCachedResponses()
@@ -226,6 +231,9 @@ final class BaseRuntime {
                 guard self.publisher.sessionCounts.clients <= 0 else { return }
                 guard self.capture.isActive else { return }
                 self.capture.stop(releasePool: true)
+                self.publisher.discardPendingFrames()
+                PixelBufferScaler.releasePools()
+                malloc_zone_pressure_relief(nil, 0)
                 self.setStreamingActive(false)
                 AppRunLog.shared.append("无视频客户端 · 已停采集")
             }

@@ -114,6 +114,13 @@ final class FramePublisher {
             started = true
             try? encoder.start()
         }
+
+        /// 大窗在编时停掉墙 VT，避免双会话顶着 phys_footprint；再开墙时 startIfNeeded 可复活
+        func parkEncoder() {
+            guard started else { return }
+            started = false
+            encoder.stop()
+        }
     }
 
     init(width: Int, height: Int) {
@@ -149,6 +156,10 @@ final class FramePublisher {
             self.lock.lock()
             self.clients.removeAll { $0.session === session }
             stopped = self.pruneLanesLocked()
+            if self.clients.isEmpty {
+                self.pendingEncode = nil
+                self.encodeScheduled = false
+            }
             self.refreshSessionSnapLocked()
             left = self.clients.count
             self.lock.unlock()
@@ -229,7 +240,9 @@ final class FramePublisher {
                 }
             }
             // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
+            var toPark: [Lane] = []
             if work.contains(where: { !$0.profile.isWall }) {
+                toPark = lanes.values.filter { $0.profile.isWall && $0.started }
                 work = work.filter { !$0.profile.isWall }
             } else {
                 // 仅墙：仍优先稳定出帧顺序
@@ -238,6 +251,7 @@ final class FramePublisher {
             lock.unlock()
 
             // start 必须在 unlock 之后，否则 VT 回调抢锁死锁 → /api/info 永久卡住
+            toPark.forEach { $0.parkEncoder() }
             toStart.forEach { $0.startIfNeeded() }
             work.forEach { $0.startIfNeeded() }
 
@@ -486,25 +500,59 @@ final class FramePublisher {
 
 enum PixelBufferScaler {
     private static let ci = CIContext(options: [.useSoftwareRenderer: false])
+    private static let lock = NSLock()
+    /// 按尺寸复用池，避免每帧 CVPixelBufferCreate 顶高 phys_footprint
+    private static var pools: [Int64: CVPixelBufferPool] = [:]
 
     static func scale(_ src: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
         let w = max(2, width - (width % 2))
         let h = max(2, height - (height % 2))
-        var dst: CVPixelBuffer?
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-            kCVPixelBufferMetalCompatibilityKey: true,
-        ]
-        let st = CVPixelBufferCreate(
-            kCFAllocatorDefault, w, h,
-            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst
-        )
-        guard st == kCVReturnSuccess, let dst else { return nil }
+        guard let dst = makeBuffer(width: w, height: h) else { return nil }
         let image = CIImage(cvPixelBuffer: src)
         let sx = CGFloat(w) / CGFloat(CVPixelBufferGetWidth(src))
         let sy = CGFloat(h) / CGFloat(CVPixelBufferGetHeight(src))
         let scaled = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
         ci.render(scaled, to: dst)
         return dst
+    }
+
+    /// 空闲停采时丢掉缩放池，配合 capture 拆池回落 footprint
+    static func releasePools() {
+        lock.lock()
+        pools.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    private static func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let key = (Int64(width) << 32) | Int64(height)
+        lock.lock()
+        var pool = pools[key]
+        if pool == nil {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 2]
+            var created: CVPixelBufferPool?
+            let st = CVPixelBufferPoolCreate(
+                kCFAllocatorDefault, poolAttrs as CFDictionary, attrs as CFDictionary, &created
+            )
+            if st == kCVReturnSuccess, let created {
+                pools[key] = created
+                pool = created
+            }
+        }
+        let use = pool
+        lock.unlock()
+        guard let use else { return nil }
+        var dst: CVPixelBuffer?
+        let aux: [String: Any] = [kCVPixelBufferPoolAllocationThresholdKey as String: 4]
+        let st = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, use, aux as CFDictionary, &dst
+        )
+        return st == kCVReturnSuccess ? dst : nil
     }
 }

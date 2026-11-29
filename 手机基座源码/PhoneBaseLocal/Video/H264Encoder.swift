@@ -252,6 +252,9 @@ final class H264Encoder {
             VTCompressionSessionInvalidate(session)
         }
         session = nil
+        pendingBuffer = nil
+        pendingPts = .invalid
+        drainScheduled = false
         ready = false
     }
 
