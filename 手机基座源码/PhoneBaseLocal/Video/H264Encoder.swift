@@ -117,12 +117,22 @@ final class H264Encoder {
             self.pendingPts = presentationTime
             guard !self.drainScheduled else { return }
             self.drainScheduled = true
-            while let buf = self.pendingBuffer {
-                self.pendingBuffer = nil
-                let pts = self.pendingPts
-                self.encodeOneLocked(buffer: buf, presentationTime: pts)
+            while true {
+                while let buf = self.pendingBuffer {
+                    self.pendingBuffer = nil
+                    let pts = self.pendingPts
+                    self.encodeOneLocked(buffer: buf, presentationTime: pts)
+                }
+                // 编完瞬间又塞进来的尾帧：再捞一次，避免 drainScheduled 早退丢调度
+                if self.pendingBuffer == nil {
+                    self.drainScheduled = false
+                    if self.pendingBuffer != nil {
+                        self.drainScheduled = true
+                        continue
+                    }
+                    break
+                }
             }
-            self.drainScheduled = false
         }
     }
 
@@ -180,18 +190,36 @@ final class H264Encoder {
     private func openSessionLocked() {
         closeSessionLocked()
         var sess: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
+        // 优先硬编：软编在 SE 全分辨率会卡在 ~20fps，大窗到不了 30
+        let spec = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+        ] as CFDictionary
+        var status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
             codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            encoderSpecification: spec,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: compressionCallback,
             refcon: Unmanaged.passUnretained(self).toOpaque(),
             compressionSessionOut: &sess
         )
+        if status != noErr || sess == nil {
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: width,
+                height: height,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: compressionCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &sess
+            )
+        }
         guard status == noErr, let sess else {
             lastEncodeStatus = status
             ready = false
@@ -201,8 +229,8 @@ final class H264Encoder {
         // 官方 PBVideoEncoder：RealTime + 不重排 + MaxFrameDelayCount=0
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Main：同码率更清晰；已关 B 帧重排，解码无额外依赖
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        // Baseline：编码更快，利于大窗稳 30；已关 B 帧重排
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         applyBitrateLocked(sess, bitrateBps: bitrateBps)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: frameRate as CFNumber)
