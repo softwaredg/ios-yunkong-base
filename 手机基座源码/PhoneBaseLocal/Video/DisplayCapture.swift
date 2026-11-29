@@ -151,6 +151,13 @@ final class DisplayCapture: NSObject {
 
     private func shouldSkipUnchanged() -> Bool {
         guard let dirtyFrameCount else { return false }
+        // dirty 计数对部分全屏视频会滞后；超时仍出帧，避免大窗卡在 ~20fps
+        let nowUs = machContinuousUs()
+        let fps = UInt64(max(5, targetFrameRate))
+        let maxGapUs = 1_000_000 / fps
+        if lastAcceptedUs > 0, nowUs &- lastAcceptedUs >= maxGapUs {
+            return false
+        }
         let cur = dirtyFrameCount(0)
         if !hasDirtyCount {
             hasDirtyCount = true

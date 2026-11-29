@@ -223,12 +223,12 @@ final class FramePublisher {
                     work.append(lane)
                 }
             }
-            // 大窗优先：先 foreground 再 wall，减少双开时墙流抢 VT/缩放把大窗拖卡
-            work.sort { a, b in
-                let aw = a.profile.isWall
-                let bw = b.profile.isWall
-                if aw != bw { return !aw && bw }
-                return a.profile.key < b.profile.key
+            // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
+            if work.contains(where: { !$0.profile.isWall }) {
+                work = work.filter { !$0.profile.isWall }
+            } else {
+                // 仅墙：仍优先稳定出帧顺序
+                work.sort { $0.profile.key < $1.profile.key }
             }
             lock.unlock()
 
