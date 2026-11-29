@@ -16,16 +16,17 @@ enum InterfaceOrientationWatch {
     }
 
     /// UIInterfaceOrientation raw 1…8（桌面 3/4/7/8 当横屏）
+    /// 投屏优先物理朝向：Helper 进程里 FBS 常钉在自身竖屏，会盖住横屏游戏/横持。
     static func currentRaw(fallbackLast: Int) -> Int {
-        if let o = fbsActiveOrientation(), (1 ... 8).contains(o) {
-            return o
-        }
         switch UIDevice.current.orientation {
         case .portrait: return 1
         case .portraitUpsideDown: return 2
         case .landscapeLeft: return 3
         case .landscapeRight: return 4
         default: break
+        }
+        if let o = fbsActiveOrientation(), (1 ... 8).contains(o) {
+            return o
         }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         if let o = scenes.first(where: { $0.activationState == .foregroundActive })?.interfaceOrientation
