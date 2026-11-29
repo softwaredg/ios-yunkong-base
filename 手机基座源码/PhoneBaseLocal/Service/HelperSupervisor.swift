@@ -2,7 +2,8 @@ import Foundation
 import Darwin
 import UIKit // mobile Helper 用 UIApplication.open；root 模式勿碰 UIApplication.shared
 
-/// 仅在 Helper 进程运行：监视主 App / 装后标记；投屏由本进程 BaseRuntime 常驻。
+/// 仅在 Helper 进程运行：监视装后标记；投屏由本进程 BaseRuntime 常驻。
+/// 装后 / 日常都不再拉主 UI 到前台（会把游戏挤掉）。
 final class HelperSupervisor {
     static let shared = HelperSupervisor()
 
@@ -11,10 +12,8 @@ final class HelperSupervisor {
     private let updateInitialDelayUs: useconds_t = 3_000_000
     private let retryUs: useconds_t = 3_000_000
     private let windowSec: TimeInterval = 180
-    /// 装后拉起最多 3 个窗口（约 3×(3s+3min)），避免失败后永久空转
+    /// 装后静默交接最多 3 个窗口
     private let maxPullWindows = 3
-    private var lastUiPullAt: Date = .distantPast
-    private var uiPullPending = true
 
     func start() {
         guard ProcessRole.isHelper else { return }
@@ -35,12 +34,11 @@ final class HelperSupervisor {
             parent, UpdateMarker.exists ? 1 : 0, ProcessRole.expectVersion
         )
         while true {
-            // 装后标记：父进程退出后拉主 UI 完成升级
             let shouldArm = UpdateMarker.exists
             if shouldArm && !armed {
                 armed = true
                 pullWindows = 0
-                NSLog("[HelperSupervisor] marker → post-update")
+                NSLog("[HelperSupervisor] marker → post-update (silent helper)")
             } else if !shouldArm && armed {
                 armed = false
                 pullWindows = 0
@@ -50,102 +48,89 @@ final class HelperSupervisor {
             if armed && (parentGone || parent <= 1) {
                 let expect = ProcessRole.expectVersion
                 pullWindows += 1
-                NSLog("[HelperSupervisor] pull main window=%d expect=%@", pullWindows, expect)
-                AppRunLog.shared.append("Supervisor 装后拉起 window=\(pullWindows) expect=\(expect)")
+                NSLog("[HelperSupervisor] silent helper window=%d expect=%@", pullWindows, expect)
+                AppRunLog.shared.append("Supervisor 静默装后拉起 window=\(pullWindows) expect=\(expect)")
                 usleep(updateInitialDelayUs)
                 guard UpdateMarker.exists else {
                     armed = false
                     pullWindows = 0
                     continue
                 }
-                let ok = pullMainUntilReady(expectVersion: expect)
+                let ok = pullHelperSilentUntilReady(expectVersion: expect)
                 if ok || pullWindows >= maxPullWindows {
                     UpdateMarker.clear()
                     armed = false
                     NSLog(
-                        "[HelperSupervisor] done ok=%d windows=%d",
-                        ok ? 1 : 0, pullWindows
+                        "[HelperSupervisor] silent done ok=%d windows=%d selfServe=%d",
+                        ok ? 1 : 0, pullWindows, BaseRuntime.shared.isRunning ? 1 : 0
                     )
+                    // 仅在已把听口交给新 Helper 时退出本进程；自己仍服役则留下
+                    if ok, !BaseRuntime.shared.isRunning {
+                        AppRunLog.shared.append("Supervisor 静默装后完成 · 本进程退出让新 Helper 服役")
+                        usleep(300_000)
+                        exit(0)
+                    }
+                    if ok {
+                        AppRunLog.shared.append("Supervisor 静默装后完成 · 本 Helper 继续服役")
+                    }
                 } else {
-                    NSLog("[HelperSupervisor] window failed, will retry")
+                    NSLog("[HelperSupervisor] silent window failed, will retry")
                     usleep(retryUs)
                 }
                 continue
             }
 
-            // 日常：应开服且主 UI 不在 → 限频拉回界面（投屏已由 Helper 续服，不依赖主 UI）
-            if !armed, ServeIntent.shouldServe, !HelperLauncher.isMainAppAlive() {
-                if uiPullPending, Date().timeIntervalSince(lastUiPullAt) >= 60 {
-                    lastUiPullAt = Date()
-                    uiPullPending = false
-                    AppRunLog.shared.append("Supervisor：主 UI 不在，拉回界面（Helper 继续服役）")
-                    fireLaunchMain()
-                }
-            } else {
-                uiPullPending = true
-            }
-
+            // 日常：Helper 已服役即可，勿拉主 UI（会挤掉前台游戏）
             usleep(500_000)
         }
     }
 
+    /// 让出 11019 → spawn 新 Helper（新 tipa 二进制）→ 探活到 expect 版本。
     @discardableResult
-    private func pullMainUntilReady(expectVersion: String) -> Bool {
+    private func pullHelperSilentUntilReady(expectVersion: String) -> Bool {
+        let probeExpect = (expectVersion.isEmpty || expectVersion == "pending") ? "" : expectVersion
         let deadline = Date().addingTimeInterval(windowSec)
         var n = 0
         while Date() < deadline {
             n += 1
-            fireLaunchMain()
-            if HelperLauncher.isMainAppAlive() {
-                usleep(800_000)
-                fireLaunchMain()
-                NSLog("[HelperSupervisor] main alive after %d expect=%@", n, expectVersion)
+            if HelperLauncher.tipaHealthy(expectVersion: probeExpect),
+               !BaseRuntime.shared.isRunning
+            {
+                // 已有别的 Helper 在听且版本对
+                NSLog("[HelperSupervisor] peer helper healthy after %d expect=%@", n, expectVersion)
                 return true
             }
-            if n >= 2, HelperLauncher.tipaHealthy(expectVersion: "") {
-                fireLaunchMain()
+            releasePortIfNeeded()
+            let spawned = HelperLauncher.ensureRunning(
+                postUpdate: false,
+                expectVersion: expectVersion.isEmpty ? "pending" : expectVersion
+            )
+            if spawned || HelperLauncher.tipaHealthy(expectVersion: probeExpect) {
+                // ensureRunning 成功时可能是「自己仍占口被误判」；再确认听口方已是新版本且非本进程
+                usleep(500_000)
+                if HelperLauncher.tipaHealthy(expectVersion: probeExpect) {
+                    if BaseRuntime.shared.isRunning {
+                        // 本进程占口且版本已是 expect（原地已是新码极少见）→ 也算成功，但别 exit
+                        NSLog("[HelperSupervisor] self still serving expect=%@", expectVersion)
+                        return true
+                    }
+                    NSLog("[HelperSupervisor] new helper healthy after %d expect=%@", n, expectVersion)
+                    return true
+                }
             }
-            NSLog("[HelperSupervisor] attempt %d", n)
+            NSLog("[HelperSupervisor] silent attempt %d", n)
             usleep(retryUs)
         }
-        fireLaunchMain()
-        return HelperLauncher.isMainAppAlive()
+        return HelperLauncher.tipaHealthy(expectVersion: probeExpect) && !BaseRuntime.shared.isRunning
     }
 
-    private func fireLaunchMain() {
-        let bid = ProcessRole.mainBundleId
-        openApplication(bid)
-        openPhonebaseURL()
-    }
-
-    private func openPhonebaseURL() {
-        guard let url = URL(string: "phonebase://relaunch") else { return }
-        if getuid() != 0 {
-            let sem = DispatchSemaphore(value: 0)
-            DispatchQueue.main.async {
-                UIApplication.shared.open(url, options: [:]) { _ in sem.signal() }
-            }
-            _ = sem.wait(timeout: .now() + 2)
+    private func releasePortIfNeeded() {
+        guard BaseRuntime.shared.isRunning else { return }
+        if Thread.isMainThread {
+            BaseRuntime.shared.stop()
+        } else {
+            DispatchQueue.main.sync { BaseRuntime.shared.stop() }
         }
-        guard let workspace = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type else { return }
-        let selDefault = NSSelectorFromString("defaultWorkspace")
-        guard workspace.responds(to: selDefault),
-              let ws = workspace.perform(selDefault)?.takeUnretainedValue() as? NSObject
-        else { return }
-        let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
-        if ws.responds(to: sel) {
-            _ = ws.perform(sel, with: url, with: nil)
-        }
-    }
-
-    private func openApplication(_ bundleId: String) {
-        guard let workspace = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type else { return }
-        let selDefault = NSSelectorFromString("defaultWorkspace")
-        guard workspace.responds(to: selDefault),
-              let ws = workspace.perform(selDefault)?.takeUnretainedValue() as? NSObject
-        else { return }
-        let selOpen = NSSelectorFromString("openApplicationWithBundleID:")
-        guard ws.responds(to: selOpen) else { return }
-        _ = ws.perform(selOpen, with: bundleId)
+        usleep(250_000)
     }
 }
