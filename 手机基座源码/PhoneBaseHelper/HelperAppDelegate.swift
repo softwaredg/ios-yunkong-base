@@ -27,6 +27,8 @@ final class HelperAppDelegate: UIResponder, UIApplicationDelegate {
         AppRunLog.shared.append(
             "Helper UIKit 起来 uid=\(getuid()) running=\(BaseRuntime.shared.isRunning ? 1 : 0) marker=\(UpdateMarker.exists ? 1 : 0)"
         )
+        // 旧 tipa 更新后常留僵尸 Helper（仍「拉回界面」）；先清兄弟再开 Supervisor
+        HelperLauncher.cullSiblingHelpers()
         HelperSupervisor.shared.start()
         // main.swift 已预开服成功则只挂 KeepAlive
         if BaseRuntime.shared.isRunning {

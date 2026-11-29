@@ -62,6 +62,20 @@ enum HelperLauncher {
         let healthyExpect = (postUpdate || expect == "pending") ? "" : expect
         // 必须是 Helper 进程在听，且主进程未占口
         if !BaseRuntime.shared.isRunning, isHelperAlive(), tipaHealthy(expectVersion: healthyExpect) {
+            // 多只 Helper 并行时旧 Supervisor 仍会「拉回界面」；只留一只
+            let siblings = PortOccupancy.listProcessNames().filter {
+                $0.pid != getpid() && isHelperName($0.name)
+            }
+            if siblings.count > 1 {
+                NSLog("[HelperLauncher] %d helpers → cull & respawn", siblings.count)
+                AppRunLog.shared.append("发现 \(siblings.count) 只 Helper，清掉重拉（防旧进程拉主 UI）")
+                terminateHelpers(except: getpid())
+                return spawnHelper(
+                    postUpdate: postUpdate,
+                    expectVersion: expect,
+                    waitHealthy: true
+                )
+            }
             NSLog("[HelperLauncher] helper already healthy expect=%@", expect)
             return true
         }
@@ -125,6 +139,8 @@ enum HelperLauncher {
     static func spawnReplacementHelper(waitHealthy: Bool = false) -> Bool {
         gate.lock()
         defer { gate.unlock() }
+        // 先清其它 helper，避免旧二进制 Supervisor 僵尸并行拉主 UI
+        terminateHelpers(except: getpid())
         return spawnHelper(
             postUpdate: false,
             expectVersion: "pending",
@@ -133,6 +149,18 @@ enum HelperLauncher {
             healthyTimeoutSec: 5,
             killIfUnhealthy: !waitHealthy
         )
+    }
+
+    /// Helper 启动时清掉其它 PhoneBaseHelper（本进程除外）。
+    static func cullSiblingHelpers() {
+        gate.lock()
+        defer { gate.unlock() }
+        let before = PortOccupancy.listProcessNames().filter {
+            $0.pid != getpid() && isHelperName($0.name)
+        }
+        guard !before.isEmpty else { return }
+        terminateHelpers(except: getpid())
+        AppRunLog.shared.append("Helper 启动清掉 \(before.count) 只兄弟进程")
     }
 
     static func terminateHelper() {
