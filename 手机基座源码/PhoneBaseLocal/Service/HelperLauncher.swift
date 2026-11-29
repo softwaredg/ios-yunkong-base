@@ -67,17 +67,20 @@ enum HelperLauncher {
                 $0.pid != getpid() && isHelperName($0.name)
             }
             if siblings.count > 1 {
-                // 留最新一只（多半在听口），只杀其余——全杀重拉会闪断大窗/墙
-                let keep = siblings.map(\.pid).max() ?? 0
+                // 先杀最新（常是抢绑失败的僵尸）；听口挂了再整批重拉
+                var rest = siblings.sorted { $0.pid > $1.pid }
                 var culled = 0
-                for p in siblings where p.pid != keep {
-                    kill(p.pid, SIGTERM)
+                while rest.count > 1 {
+                    let victim = rest.removeFirst()
+                    kill(victim.pid, SIGTERM)
                     usleep(50_000)
-                    kill(p.pid, SIGKILL)
+                    kill(victim.pid, SIGKILL)
                     culled += 1
+                    usleep(100_000)
+                    if !tipaHealthy(expectVersion: healthyExpect) { break }
                 }
-                usleep(150_000)
                 if tipaHealthy(expectVersion: healthyExpect) {
+                    let keep = rest.first?.pid ?? 0
                     NSLog("[HelperLauncher] culled %d extras keep=%d", culled, keep)
                     AppRunLog.shared.append(
                         "发现 \(siblings.count) 只 Helper，清掉 \(culled) 只多余（保留 pid=\(keep)）"
@@ -177,7 +180,7 @@ enum HelperLauncher {
         }
         guard !before.isEmpty else { return }
         terminateHelpers(except: getpid())
-        AppRunLog.shared.append("Helper 启动清掉 \(before.count) 只兄弟进程")
+        AppRunLog.shared.append("清掉 \(before.count) 只兄弟 Helper")
     }
 
     static func terminateHelper() {

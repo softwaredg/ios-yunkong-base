@@ -29,6 +29,7 @@ final class HelperSupervisor {
         let parent = ProcessRole.parentPid
         var armed = false
         var pullWindows = 0
+        var cullTicks = 0
         NSLog(
             "[HelperSupervisor] watch parent=%d marker=%d expect=%@",
             parent, UpdateMarker.exists ? 1 : 0, ProcessRole.expectVersion
@@ -80,7 +81,12 @@ final class HelperSupervisor {
                 continue
             }
 
-            // 日常：Helper 已服役即可，勿拉主 UI（会挤掉前台游戏）
+            // 日常：勿拉主 UI；约每 10s 清兄弟僵尸（重复 spawn / 内存守卫会堆多只）
+            cullTicks += 1
+            if BaseRuntime.shared.isRunning, cullTicks >= 20 {
+                cullTicks = 0
+                HelperLauncher.cullSiblingHelpers()
+            }
             usleep(500_000)
         }
     }
