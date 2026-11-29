@@ -93,8 +93,8 @@ final class BaseRuntime {
                 guard let self else { return }
                 let tag = listenPort == self.usbPort ? "USB" : "LAN"
                 let profile = VideoStreamProfile.from(query: query, defaults: VideoSettingsStore.shared.defaults)
-                let preview = (query["preview"] == "1" || query["preview"]?.lowercased() == "true")
-                let kind = preview ? "预览" : "大窗"
+                // wall 走 query.profile，不是 preview=1（PC 直连墙从不带 preview）
+                let kind = profile.isWall ? "墙预览" : "大窗"
                 self.appendConnLogThrottled("视频通道 \(kind) · \(tag)", key: "video|\(tag)|\(kind)")
                 self.publisher.attach(session, profile: profile)
             }
@@ -213,14 +213,24 @@ final class BaseRuntime {
         }
     }
 
+    /// 客户端闪断时别立刻停采（否则墙每秒启停 → 黑闪 + 日志刷屏 + 内存毛刺）
+    private var idleCaptureWork: DispatchWorkItem?
+
     private func syncCaptureToClientCount(_ n: Int) {
         guard isRunning else { return }
+        idleCaptureWork?.cancel()
+        idleCaptureWork = nil
         if n <= 0 {
-            if capture.isActive {
-                capture.stop(releasePool: true)
-                setStreamingActive(false)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isRunning else { return }
+                guard self.publisher.sessionCounts.clients <= 0 else { return }
+                guard self.capture.isActive else { return }
+                self.capture.stop(releasePool: true)
+                self.setStreamingActive(false)
                 AppRunLog.shared.append("无视频客户端 · 已停采集")
             }
+            idleCaptureWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
             return
         }
         if !capture.isActive {
