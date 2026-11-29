@@ -80,8 +80,9 @@ final class FramePublisher {
         let encoder: H264Encoder
         var lastConfig: Data?
         var lastEmitSerial: Int64 = 0
-        /// 墙钟限帧（不用 measuredInputHz：低估时会每帧都出 → ~采集帧率）
-        var lastEmitAt: CFAbsoluteTime = 0
+        /// 积分限帧：采集落在 (fps, 2·fps) 时，若用「距上次≥1/fps」会欠采样到 ~采集/2（37Hz→~20）
+        var emitCredit: Double = 0
+        var lastCreditAt: CFAbsoluteTime = 0
         private(set) var started = false
         weak var owner: FramePublisher?
 
@@ -214,11 +215,15 @@ final class FramePublisher {
                 guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
                 if !existed { toStart.append(lane) }
                 let fps = max(5, lane.profile.frameRate)
-                let minGap = 1.0 / Double(fps)
+                let period = 1.0 / Double(fps)
                 let now = CFAbsoluteTimeGetCurrent()
-                let due = lane.lastEmitAt == 0 || (now - lane.lastEmitAt) >= minGap
-                if due {
-                    lane.lastEmitAt = now
+                if lane.lastCreditAt == 0 { lane.lastCreditAt = now }
+                lane.emitCredit += now - lane.lastCreditAt
+                lane.lastCreditAt = now
+                // 暂停后别一次补太多
+                if lane.emitCredit > period * 2 { lane.emitCredit = period * 2 }
+                if lane.emitCredit >= period {
+                    lane.emitCredit -= period
                     lane.lastEmitSerial = serial
                     work.append(lane)
                 }
