@@ -442,6 +442,11 @@ final class BaseRuntime {
                 MemoryGuard.shared.setEnabled(on)
             }
             return jsonOK(MemoryGuard.shared.status)
+        case "/api/control/keyframe":
+            // 墙/大窗分开要关键帧：lane=wall|foreground|all
+            let lane = (query["lane"] ?? "all").lowercased()
+            publisher.requestKeyframe(lane: lane)
+            return jsonOK(["action": "keyframe", "lane": lane])
         default:
             return Data(#"{"ok":false,"error":"unknown"}"#.utf8)
         }

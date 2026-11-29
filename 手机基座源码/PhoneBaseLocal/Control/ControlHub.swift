@@ -83,6 +83,7 @@ final class ControlHub {
             "homeAvailable": true,
             "textAvailable": textAvailable,
             "keyboardAvailable": keyboardAvailable,
+            "binaryPointer": true,
             "geometry": geometryDict(),
         ]
         if let data = try? JSONSerialization.data(withJSONObject: ready),
@@ -93,6 +94,9 @@ final class ControlHub {
         session.onText = { [weak self, weak session] text in
             guard let self, let session else { return }
             self.handle(text: text, session: session)
+        }
+        session.onBinary = { [weak self] data in
+            self?.handleBinary(data)
         }
         session.onClose = { [weak self, weak session] in
             guard let self, let session else { return }
@@ -126,6 +130,36 @@ final class ControlHub {
             "revision": revision,
             "changedAtUs": Int(Date().timeIntervalSince1970 * 1_000_000),
         ]
+    }
+
+    /// 二进制 pointer：`P1` + action u8 + x f32 LE + y f32 LE（共 11 字节）
+    /// action: 0=up 1=down 2=move 3=cancel
+    private func handleBinary(_ data: Data) {
+        guard data.count >= 11, data[0] == 0x50, data[1] == 0x31 else { return }
+        let actionCode = data[2]
+        guard let x = Self.readF32LE(data, 3), let y = Self.readF32LE(data, 7) else { return }
+        let action: String
+        switch actionCode {
+        case 0: action = "up"
+        case 1: action = "down"
+        case 2: action = "move"
+        case 3:
+            injector.pointer(action: "cancel", x: 0, y: 0)
+            return
+        default:
+            return
+        }
+        guard x.isFinite, y.isFinite, x >= 0, x <= 1, y >= 0, y <= 1 else { return }
+        injector.pointer(action: action, x: Double(x), y: Double(y))
+    }
+
+    private static func readF32LE(_ data: Data, _ offset: Int) -> Float? {
+        guard offset + 4 <= data.count else { return nil }
+        var bits: UInt32 = 0
+        _ = withUnsafeMutableBytes(of: &bits) { buf in
+            data.copyBytes(to: buf, from: offset ..< (offset + 4))
+        }
+        return Float(bitPattern: UInt32(littleEndian: bits))
     }
 
     private func handle(text: String, session: WebSocketSession) {

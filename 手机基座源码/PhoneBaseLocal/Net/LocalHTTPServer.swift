@@ -255,7 +255,8 @@ final class LocalHTTPServer {
         } else if (method == "GET" || method == "POST")
                     && (path == "/api/control/stop"
                         || path == "/api/control/restart"
-                        || path == "/api/control/memory-guard")
+                        || path == "/api/control/memory-guard"
+                        || path == "/api/control/keyframe")
         {
             let body = onControlAPI?(path, query) ?? Data(#"{"ok":false,"error":"no-handler"}"#.utf8)
             respond(fd: fd, status: 200, contentType: "application/json", body: body)

@@ -266,11 +266,20 @@ final class FramePublisher {
         }
     }
 
-    func requestKeyframe() {
+    /// lane: `wall` | `foreground` | `all`（默认 all）
+    func requestKeyframe(lane: String = "all") {
         lock.lock()
-        let all = Array(lanes.values)
+        let want = lane.lowercased()
+        let targets: [Lane]
+        if want == "wall" {
+            targets = lanes.values.filter { $0.profile.isWall }
+        } else if want == "foreground" || want == "focus" {
+            targets = lanes.values.filter { !$0.profile.isWall }
+        } else {
+            targets = Array(lanes.values)
+        }
         lock.unlock()
-        all.forEach { $0.encoder.forceKeyFrame() }
+        targets.forEach { $0.encoder.forceKeyFrame() }
     }
 
     func recycleEncoder(reason: String) {
