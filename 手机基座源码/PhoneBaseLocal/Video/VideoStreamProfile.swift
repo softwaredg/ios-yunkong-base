@@ -261,7 +261,10 @@ final class VideoSettingsStore {
                 bitrateBps: min(base.bitrateBps, 3_000_000)
             )
         }
-        let br = max(400_000, base.bitrateBps * networkBitratePermille / 1000)
+        // 大窗不乘 networkBitratePermille：PC hub 已对浏览器背压丢帧。
+        // 再压会把目标码率长期卡在约 0.64×（如 3Mbps→1.92Mbps）。
+        // 墙流 ABR 仍在 FramePublisher.applyEffectiveBitrateToLanesLocked 里 ×permille。
+        let br = max(400_000, base.bitrateBps)
         let minBps = minBitrateMbps * 1_000_000
         let maxBps = maxBitrateMbps * 1_000_000
         return VideoStreamProfile(
