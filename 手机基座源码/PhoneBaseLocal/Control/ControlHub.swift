@@ -248,20 +248,31 @@ final class ControlHub {
             }
             let needArm = (url.scheme ?? "").lowercased() == "apple-magnifier"
             let parsedVer = TipaSelfUpdate.versionFromInstallURL(url) ?? ""
-            // 先 open 巨魔（样板：workspace + UIApplication），再武装：
-            // arm 在主进程回退时会 stop BaseRuntime 并掐断 WS，若先 arm 会导致 open 被跳过。
+            // 无论主进程/Helper：先落装后标记，避免 Never 自动装抢在 arm 前。
+            // Helper 可直接完整武装（不掐口）；主进程完整 arm 会 stop 听口，放到 open 成功后再做。
+            if needArm {
+                let expect = parsedVer.isEmpty ? "pending" : parsedVer
+                UpdateMarker.write(expectVersion: expect, baselineLocal: TipaSelfUpdate.localVersion)
+                ServeIntent.set(true)
+                if ProcessRole.isHelper {
+                    HelperLauncher.armPostUpdate(expectVersion: parsedVer)
+                }
+            }
             TipaSelfUpdate.openTrollStore(url: url) { [weak self, weak session] ok in
                 guard let self else { return }
                 if ok {
                     AppRunLog.shared.append("控制通道打开巨魔 scheme=\(url.scheme ?? "?")")
                     if let session { self.ack(session, seq: seq, ok: true) }
-                    if needArm {
+                    if needArm, !ProcessRole.isHelper {
                         DispatchQueue.global(qos: .userInitiated).async {
                             HelperLauncher.armPostUpdate(expectVersion: parsedVer)
                         }
                     }
                 } else {
                     AppRunLog.shared.append("控制通道打开失败 scheme=\(url.scheme ?? "?")")
+                    if needArm {
+                        UpdateMarker.clear()
+                    }
                     if let session { self.ack(session, seq: seq, ok: false, error: "open failed") }
                 }
             }

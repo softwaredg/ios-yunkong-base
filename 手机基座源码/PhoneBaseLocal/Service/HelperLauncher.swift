@@ -118,6 +118,8 @@ enum HelperLauncher {
         // expect 必须是目标新版本；空则用 pending 哨兵，避免写成 local 导致装前就被 resume 清掉
         let expect = expectVersion.isEmpty ? "pending" : expectVersion
         UpdateMarker.write(expectVersion: expect, baselineLocal: TipaSelfUpdate.localVersion)
+        // 装完必须自动开服（不强开主 UI）
+        ServeIntent.set(true)
         // 已在 Helper 内：只写标记，Supervisor 静默交接新 Helper；切勿 stop 自己 / 勿拉主 UI
         if ProcessRole.isHelper {
             AppRunLog.shared.append("已武装装后静默拉起（本进程即 Helper）expect=\(expect)")

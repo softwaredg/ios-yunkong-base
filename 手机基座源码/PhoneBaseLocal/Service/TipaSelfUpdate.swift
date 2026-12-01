@@ -182,8 +182,10 @@ enum TipaSelfUpdate {
             return cmpVer(local, expect) >= 0
         }()
         if upgraded && expectMet {
-            AppRunLog.shared.append("装后续上完成 local=\(local) expect=\(expect) baseline=\(baseline)")
-            UpdateMarker.clear()
+            // 不在这里清标记（可能在主线程，且会和 HelperSupervisor 交班抢清）
+            AppRunLog.shared.append(
+                "装后续上：版本已到位 local=\(local) expect=\(expect) baseline=\(baseline)，标记交 Supervisor"
+            )
         } else {
             AppRunLog.shared.append("装后续上：local=\(local) expect=\(expect) baseline=\(baseline)，保留标记")
         }

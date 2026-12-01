@@ -352,9 +352,21 @@ final class RootViewController: UIViewController {
                 )
                 var text = "有新版 \(manifest.version)（本机 \(local)）"
                 if !manifest.notes.isEmpty { text += "\n\(manifest.notes)" }
-                text += "\n点上方按钮将自动跳转巨魔安装"
-                self.updateHint.text = text
-                AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)）")
+                if silent {
+                    text += "\n正在自动跳转巨魔安装…"
+                    self.updateHint.text = text
+                    AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)），自动安装")
+                    // ponytail: 仅启动时 silent 一次；用户点「稍后」不会再弹
+                    if self.presentedViewController == nil {
+                        let guide = TipaInstallGuideViewController(manifest: manifest)
+                        guide.modalPresentationStyle = .fullScreen
+                        self.present(guide, animated: true)
+                    }
+                } else {
+                    text += "\n点上方按钮将自动跳转巨魔安装"
+                    self.updateHint.text = text
+                    AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)）")
+                }
             case let .failed(msg):
                 if silent {
                     self.updateHint.text = "当前版本 \(TipaSelfUpdate.localVersion)\n检查失败：\(msg)"

@@ -59,20 +59,27 @@ final class HelperSupervisor {
                 }
                 let ok = pullHelperSilentUntilReady(expectVersion: expect)
                 if ok || pullWindows >= maxPullWindows {
-                    UpdateMarker.clear()
-                    armed = false
                     NSLog(
                         "[HelperSupervisor] silent done ok=%d windows=%d selfServe=%d",
                         ok ? 1 : 0, pullWindows, BaseRuntime.shared.isRunning ? 1 : 0
                     )
-                    // 仅在已把听口交给新 Helper 时退出本进程；自己仍服役则留下
-                    if ok, !BaseRuntime.shared.isRunning {
-                        AppRunLog.shared.append("Supervisor 静默装后完成 · 本进程退出让新 Helper 服役")
-                        usleep(300_000)
-                        exit(0)
-                    }
                     if ok {
+                        UpdateMarker.clear()
+                        armed = false
+                        goHomeAfterUpdate()
+                        // 仅在已把听口交给新 Helper 时退出本进程；自己仍服役则留下
+                        if !BaseRuntime.shared.isRunning {
+                            AppRunLog.shared.append("Supervisor 静默装后完成 · 本进程退出让新 Helper 服役")
+                            usleep(300_000)
+                            exit(0)
+                        }
                         AppRunLog.shared.append("Supervisor 静默装后完成 · 本 Helper 继续服役")
+                    } else {
+                        // 窗口耗尽：清标记防死循环，但必须保住 11019
+                        ensureListeningAfterFailedHandoff()
+                        UpdateMarker.clear()
+                        armed = false
+                        AppRunLog.shared.append("装后交班未达预期，已尝试保听口")
                     }
                 } else {
                     NSLog("[HelperSupervisor] silent window failed, will retry")
@@ -91,10 +98,15 @@ final class HelperSupervisor {
         }
     }
 
-    /// 让出 11019 → spawn 新 Helper（新 tipa 二进制）→ 探活到 expect 版本。
+    /// 让出 11019 → spawn 新 Helper（新 tipa 二进制）→ 探活到 expect 版本并听口。
     @discardableResult
     private func pullHelperSilentUntilReady(expectVersion: String) -> Bool {
+        ServeIntent.set(true)
         let probeExpect = (expectVersion.isEmpty || expectVersion == "pending") ? "" : expectVersion
+        // 无明确目标版本时先等一会，避免标记一写（父进程已不在）就立刻让出口
+        if probeExpect.isEmpty {
+            usleep(15_000_000)
+        }
         let deadline = Date().addingTimeInterval(windowSec)
         var n = 0
         while Date() < deadline {
@@ -106,7 +118,15 @@ final class HelperSupervisor {
                 NSLog("[HelperSupervisor] peer helper healthy after %d expect=%@", n, expectVersion)
                 return true
             }
+            // 磁盘尚未换到目标版本：安装中，保持当前听口
+            if !probeExpect.isEmpty, !Self.onDiskVersionReady(expect: probeExpect) {
+                NSLog("[HelperSupervisor] wait disk expect=%@ attempt=%d", expectVersion, n)
+                usleep(retryUs)
+                continue
+            }
+            // 磁盘已新但内存仍旧 → 下面让出口并 spawn 新二进制
             releasePortIfNeeded()
+            // postUpdate=false + waitHealthy → FORCE_SERVE，装后必开 11019
             let spawned = HelperLauncher.ensureRunning(
                 postUpdate: false,
                 expectVersion: expectVersion.isEmpty ? "pending" : expectVersion
@@ -124,15 +144,59 @@ final class HelperSupervisor {
                     return true
                 }
             }
+            // root 交班失败时：若本进程已是 mobile，直接自己开服兜底
+            if getuid() != 0, !BaseRuntime.shared.isRunning {
+                let selfOk = BaseRuntime.shared.start(notifyStatus: true)
+                if selfOk, HelperLauncher.tipaHealthy(expectVersion: probeExpect) {
+                    NSLog("[HelperSupervisor] self-serve fallback after %d", n)
+                    AppRunLog.shared.append("装后本 Helper 直接开服成功")
+                    return true
+                }
+            }
             NSLog("[HelperSupervisor] silent attempt %d", n)
             usleep(retryUs)
         }
-        return HelperLauncher.tipaHealthy(expectVersion: probeExpect) && !BaseRuntime.shared.isRunning
+        return HelperLauncher.tipaHealthy(expectVersion: probeExpect)
     }
 
     private func releasePortIfNeeded() {
         guard BaseRuntime.shared.isRunning else { return }
         BaseRuntime.shared.stop()
         usleep(250_000)
+    }
+
+    /// 读磁盘 Info.plist（非进程内存）判断 tipa 是否已覆盖安装到 expect。
+    private static func onDiskVersionReady(expect: String) -> Bool {
+        let plistPath = Bundle.main.bundlePath + "/Info.plist"
+        guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+              let ver = dict["CFBundleShortVersionString"] as? String,
+              !ver.isEmpty
+        else { return false }
+        return TipaSelfUpdate.cmpVer(ver, expect) >= 0
+    }
+
+    /// 交班失败时至少恢复听口（版本可能仍旧，但电脑还能连）。
+    private func ensureListeningAfterFailedHandoff() {
+        ServeIntent.set(true)
+        if HelperLauncher.tipaHealthy(expectVersion: "") { return }
+        if getuid() != 0 {
+            if !BaseRuntime.shared.isRunning {
+                _ = BaseRuntime.shared.start(notifyStatus: true)
+            }
+            if HelperLauncher.tipaHealthy(expectVersion: "") { return }
+        }
+        _ = HelperLauncher.ensureRunning(postUpdate: false, expectVersion: "pending")
+    }
+
+    /// 装完常停在巨魔页；点一下 Home 回桌面（不强开基座 UI）。
+    private func goHomeAfterUpdate() {
+        guard let hid = IOHIDTouchInjector.makeIfPossible() else {
+            AppRunLog.shared.append("装后回桌面失败：无 IOHID")
+            return
+        }
+        hid.pressHome()
+        // pressHome 走 keyQueue；给创建 client + 脉冲留余量再可能 exit
+        usleep(250_000)
+        AppRunLog.shared.append("装后已发 Home → 回桌面")
     }
 }
