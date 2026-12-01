@@ -94,7 +94,7 @@ enum TipaSelfUpdate {
     }
 
     static func check(completion: @escaping (CheckResult) -> Void) {
-        var req = URLRequest(url: manifestURL, timeoutInterval: 8)
+        var req = URLRequest(url: manifestURL, timeoutInterval: 4)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         URLSession.shared.dataTask(with: req) { data, resp, err in
             let local = localVersion

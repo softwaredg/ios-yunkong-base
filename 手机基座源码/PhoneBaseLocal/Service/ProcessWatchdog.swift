@@ -21,11 +21,7 @@ enum ProcessWatchdog {
             return ok
         }
         if BaseRuntime.shared.isRunning {
-            if Thread.isMainThread {
-                BaseRuntime.shared.stop()
-            } else {
-                DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-            }
+            BaseRuntime.shared.stop()
             // 给内核一点时间释放 11019，否则 Helper bind 失败后主进程又 exit → Wi‑Fi 整晚空窗
             usleep(400_000)
         }

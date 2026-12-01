@@ -98,13 +98,14 @@ final class RootViewController: UIViewController {
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAppBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
 
-        statusPoll = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-            self?.gateway.refreshStatus { [weak self] in
-                self?.refreshHero()
-                self?.refreshDeviceInfo(light: true)
-            }
-        }
+        startStatusPoll()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.runSelfTest(silent: true)
@@ -113,6 +114,21 @@ final class RootViewController: UIViewController {
 
     deinit {
         statusPoll?.invalidate()
+    }
+
+    private func startStatusPoll() {
+        statusPoll?.invalidate()
+        statusPoll = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            self?.gateway.refreshStatus { [weak self] in
+                self?.refreshHero()
+                self?.refreshDeviceInfo(light: true)
+            }
+        }
+    }
+
+    @objc private func onAppBackground() {
+        statusPoll?.invalidate()
+        statusPoll = nil
     }
 
     @objc private func onSelfTestTap() {
@@ -243,6 +259,7 @@ final class RootViewController: UIViewController {
     }
 
     @objc private func onAppActive() {
+        if statusPoll == nil { startStatusPoll() }
         refreshIP()
         gateway.refreshStatus { [weak self] in
             self?.refreshDeviceInfo()
@@ -314,13 +331,12 @@ final class RootViewController: UIViewController {
 
     private func checkUpdate(silent: Bool) {
         if !silent {
-            updateButton.isEnabled = false
+            // 不禁用整页其它按钮；更新键保持可点，避免「半天点不动」体感
             updateHint.text = "正在检查更新…"
             AppRunLog.shared.append("开始检查更新")
         }
         TipaSelfUpdate.check { [weak self] result in
             guard let self else { return }
-            self.updateButton.isEnabled = true
             switch result {
             case let .upToDate(local, remote):
                 self.pendingManifest = nil

@@ -31,12 +31,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func applicationDidEnterBackground(_ application: UIApplication) {
         AppRunLog.shared.append("主 UI 进入后台")
         BackgroundKeepAlive.shared.start()
-        // Helper 若已在听则只改标记；未听则保持主进程兜底，勿停口交回（交回失败会空窗）
-        if ServiceGateway.shared.isInProcess, HelperLauncher.isHelperAlive(),
-           HelperLauncher.tipaHealthy(expectVersion: "") {
-            DispatchQueue.global(qos: .utility).async {
-                ServiceGateway.shared.refreshStatus()
-            }
+        // tipaHealthy 含同步 HTTP，禁止在主线程调用
+        DispatchQueue.global(qos: .utility).async {
+            guard ServiceGateway.shared.isInProcess, HelperLauncher.isHelperAlive(),
+                  HelperLauncher.tipaHealthy(expectVersion: "")
+            else { return }
+            ServiceGateway.shared.refreshStatus()
         }
     }
 

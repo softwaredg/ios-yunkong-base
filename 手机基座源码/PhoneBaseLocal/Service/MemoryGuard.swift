@@ -179,7 +179,7 @@ final class MemoryGuard {
                 trimmedForPressure = false
                 persist()
                 state = "normal"
-                DispatchQueue.main.async { [weak self] in
+                DispatchQueue.global(qos: .utility).async { [weak self] in
                     self?.onRecovered?()
                 }
             } else if state != "cooldown" && state != "rate-limited" {
@@ -205,7 +205,8 @@ final class MemoryGuard {
             // 投递占坑（非 restartScheduled）：soft-ok / waiting-idle 仍可再次进入硬阈
             overLimitPosted = true
             // 不清 overLimitSince：waiting-idle 时可再入；noteRestart / 降回时再清
-            DispatchQueue.main.async { [weak self] in
+            // 勿上主线程：拆池 / softRestart 很重，会把 tipa 按钮卡死
+            DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
                 self.onOverLimit?(cur)
                 // hardExit 会 markRestarting；未硬退则放开，允许后续 tick 再决策
@@ -227,7 +228,7 @@ final class MemoryGuard {
             trimArmedSince = nil
             trimmedForPressure = true
             persist()
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.onTrim?(cur)
             }
             return

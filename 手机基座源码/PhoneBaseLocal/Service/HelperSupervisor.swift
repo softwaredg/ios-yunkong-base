@@ -132,11 +132,7 @@ final class HelperSupervisor {
 
     private func releasePortIfNeeded() {
         guard BaseRuntime.shared.isRunning else { return }
-        if Thread.isMainThread {
-            BaseRuntime.shared.stop()
-        } else {
-            DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-        }
+        BaseRuntime.shared.stop()
         usleep(250_000)
     }
 }

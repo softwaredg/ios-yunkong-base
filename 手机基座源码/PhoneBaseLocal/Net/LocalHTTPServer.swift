@@ -133,9 +133,11 @@ final class LocalHTTPServer {
             let n = acceptCount
             DispatchQueue.main.async { [weak self] in self?.onAccepted?(n, ip) }
 
-            // 每连接独立线程，彻底避开 GCD 队列被 WebSocket/慢连接拖死
-            Thread.detachNewThread { [weak self] in
-                self?.handleClient(fd: client, peer: ip)
+            // 并发队列 + autoreleasepool：避免每连接原生 Thread 堆栈/泄漏，且不堵 accept
+            queue.async { [weak self] in
+                autoreleasepool {
+                    self?.handleClient(fd: client, peer: ip)
+                }
             }
         }
     }

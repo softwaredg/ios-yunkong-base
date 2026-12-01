@@ -40,11 +40,26 @@ final class BaseRuntime {
     private let memVetoBytes: UInt64 = 800 * 1024 * 1024
     private var memMetricsTimer: DispatchSourceTimer?
     private var lastMemMetricsAt: Date?
+    /// 内存清理 / soft / mem 日志：离开主线程，避免 tipa UI 点不动
+    private let memWorkQueue: DispatchQueue = {
+        let q = DispatchQueue(label: "phonebase.mem", qos: .utility)
+        q.setSpecific(key: BaseRuntime.memQueueKey, value: 1)
+        return q
+    }()
+    private static let memQueueKey = DispatchSpecificKey<UInt8>()
     /// 启动 / soft 后的 footprint 基线；慢爬超阈值则 softRestart
     private var memBaselineFootprint: UInt64 = 0
     private var lastMemCreepSoftAt: Date?
+    /// soft 回收失败连击 → 硬重启（避免只抬 baseline）
+    private var memCreepSoftFailStreak = 0
+    private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
+    private let memCreepSoftFailBeforeHard = 2
+    /// 有观众时慢爬阈值（避免播着乱 soft）
     private let memCreepDeltaBytes: UInt64 = 48 * 1024 * 1024
+    /// 空闲 clients=0：日志可见 ~150KB/min 慢爬，48MB 永远够不着 → 8MB 触发 soft
+    private let memCreepIdleDeltaBytes: UInt64 = 8 * 1024 * 1024
     private let memCreepMinInterval: TimeInterval = 30 * 60
+    private var lastIdleOrientationPollAt: Date?
 
     private init() {
         let size = DeviceIdentity.screenSize()
@@ -132,6 +147,7 @@ final class BaseRuntime {
         }
         wire(server)
         wire(usbServer)
+        memWorkQueue.setSpecific(key: Self.memQueueKey, value: 1)
 
         publisher.onTimestampUs = { [weak self] ts in
             self?.controlHub.latestFrameTimestampUs = ts
@@ -141,17 +157,19 @@ final class BaseRuntime {
         }
 
         MemoryGuard.shared.onTrim = { [weak self] bytes in
-            self?.handleMemoryTrim(bytes: bytes)
+            self?.memWorkQueue.async { self?.handleMemoryTrim(bytes: bytes) }
         }
         MemoryGuard.shared.onOverLimit = { [weak self] bytes in
-            self?.handleMemoryHard(bytes: bytes)
+            self?.memWorkQueue.async { self?.handleMemoryHard(bytes: bytes) }
         }
         MemoryGuard.shared.onRecovered = { [weak self] in
-            self?.memHardStreak = 0
-            VideoSettingsStore.shared.setPressureTrimmed(false)
-            self?.syncCaptureRateFromSettings()
-            self?.publisher.applyDefaultsFromSettings()
-            self?.notify("内存护栏恢复 · 允许升画质")
+            self?.memWorkQueue.async {
+                self?.memHardStreak = 0
+                VideoSettingsStore.shared.setPressureTrimmed(false)
+                self?.syncCaptureRateFromSettings()
+                self?.publisher.applyDefaultsFromSettings()
+                self?.notify("内存护栏恢复 · 允许升画质")
+            }
         }
         // 护栏只在本进程听口时开；交回 Helper 后主进程若不停会误杀后台 UI（一夜两轮硬重启）
         publisher.onVideoClientsChanged = { [weak self] n in
@@ -165,7 +183,7 @@ final class BaseRuntime {
     /// 长连诊断：clients/lanes/footprint，便于确认泄漏是否收敛
     private func startMemMetricsTimer() {
         if memMetricsTimer != nil { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
+        let t = DispatchSource.makeTimerSource(queue: memWorkQueue)
         t.schedule(deadline: .now() + 60, repeating: 60)
         t.setEventHandler { [weak self] in self?.logMemMetricsIfDue() }
         t.resume()
@@ -192,16 +210,18 @@ final class BaseRuntime {
         )
         // 有无观众都施压，促 malloc 页回落
         malloc_zone_pressure_relief(nil, 0)
-        // 空闲：拆池 / 清积压，不启采、不建 VT（recycleEncoder 无客户端会新建车道）
+        // 空闲：拆池 / 清积压 / 停 VT，不启采、不建车道
         if counts.clients <= 0 {
             if !capture.isActive {
                 capture.releasePixelBufferPool()
             }
             publisher.discardPendingFrames()
+            publisher.releaseEncodersIdle()
             PixelBufferScaler.releasePools()
         }
-        // 相对基线爬升 ≥48MB 且距上次 soft ≥30min → softRestart
-        if delta >= memCreepDeltaBytes {
+        // 空闲 8MB / 有观众 48MB；距上次 soft ≥30min → softRestart
+        let creepLimit = counts.clients <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
+        if delta >= creepLimit {
             let cooled: Bool
             if let last = lastMemCreepSoftAt {
                 cooled = now.timeIntervalSince(last) >= memCreepMinInterval
@@ -211,10 +231,10 @@ final class BaseRuntime {
             if cooled {
                 lastMemCreepSoftAt = now
                 AppRunLog.shared.append(
-                    "mem-creep · softRestart delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint)"
+                    "mem-creep · softRestart delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(counts.clients)"
                 )
+                // softRestart 内部决定是否 rebaseline / 失败硬退；此处勿无条件抬 baseline
                 _ = softRestart(reason: "mem-creep", detail: "delta=\(delta)", note: true)
-                refreshMemBaseline()
             }
         }
     }
@@ -240,7 +260,12 @@ final class BaseRuntime {
         capture.releasePixelBufferPool()
         publisher.discardPendingFrames()
         PixelBufferScaler.releasePools()
-        publisher.recycleEncoder(reason: "releaseUnused-\(reason)")
+        // 无观众只拆 VT；有观众才 recycle（否则 ensureLane 空转车道）
+        if publisher.sessionCounts.clients > 0 {
+            publisher.recycleEncoder(reason: "releaseUnused-\(reason)")
+        } else {
+            publisher.releaseEncodersIdle()
+        }
         malloc_zone_pressure_relief(nil, 0)
         URLCache.shared.removeAllCachedResponses()
         notify("releaseUnusedMemory · \(reason) footprint=\(MemoryGuard.physFootprint())")
@@ -265,13 +290,20 @@ final class BaseRuntime {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isRunning else { return }
                 guard self.publisher.sessionCounts.clients <= 0 else { return }
-                guard self.capture.isActive else { return }
-                self.capture.stop(releasePool: true)
+                let wasActive = self.capture.isActive
+                if wasActive {
+                    self.capture.stop(releasePool: true)
+                } else {
+                    self.capture.releasePixelBufferPool()
+                }
                 self.publisher.discardPendingFrames()
+                self.publisher.releaseEncodersIdle()
                 PixelBufferScaler.releasePools()
                 malloc_zone_pressure_relief(nil, 0)
                 self.setStreamingActive(false)
-                AppRunLog.shared.append("无视频客户端 · 已停采集")
+                if wasActive {
+                    AppRunLog.shared.append("无视频客户端 · 已停采集")
+                }
             }
             idleCaptureWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
@@ -432,29 +464,61 @@ final class BaseRuntime {
         return (try? JSONSerialization.data(withJSONObject: out)) ?? Data(#"{"ok":true}"#.utf8)
     }
 
-    /// 对齐官方 soft restart：拆池 + 重建 capture/encoder，WS 不断
+    /// 对齐官方 soft restart：拆池 + 重建 capture/encoder，WS 不断。
+    /// 仅 footprint 明显下降才 refreshMemBaseline；连续回收失败 → hardExit。
     @discardableResult
     func softRestart(reason: String, detail: String? = nil, note: Bool = true) -> Bool {
-        if note {
-            MemoryGuard.shared.noteRestart(reason: reason)
+        let run: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            if note {
+                MemoryGuard.shared.noteRestart(reason: reason)
+            }
+            guard self.isRunning else {
+                let ok = self.start(notifyStatus: true)
+                self.notify("重启(\(reason)) → \(ok ? "已启动" : "失败")")
+                return ok
+            }
+            let before = MemoryGuard.physFootprint()
+            self.releaseUnusedMemory(reason: reason)
+            let after = MemoryGuard.physFootprint()
+            let dropped = before > after ? before - after : 0
+            let reclaimed =
+                dropped >= self.memSoftReclaimMinDrop
+                || after + self.memCreepIdleDeltaBytes / 2 <= max(self.memBaselineFootprint, 1)
+            if reclaimed {
+                self.memCreepSoftFailStreak = 0
+                self.refreshMemBaseline()
+                var msg = "已重启 · \(reason)"
+                if let detail, !detail.isEmpty { msg += " · \(detail)" }
+                msg += " · drop=\(dropped)"
+                self.notify(msg)
+                return true
+            }
+            self.memCreepSoftFailStreak += 1
+            AppRunLog.shared.append(
+                "softRestart 回收不足 · \(reason) before=\(before) after=\(after) drop=\(dropped) streak=\(self.memCreepSoftFailStreak)"
+            )
+            if self.memCreepSoftFailStreak >= self.memCreepSoftFailBeforeHard {
+                self.hardExitForMemory(bytes: after, reason: "mem-creep-soft-fail")
+                return false
+            }
+            var msg = "已重启 · \(reason)（回收不足未改基线）"
+            if let detail, !detail.isEmpty { msg += " · \(detail)" }
+            self.notify(msg)
+            return true
         }
-        guard isRunning else {
-            let ok = start(notifyStatus: true)
-            notify("重启(\(reason)) → \(ok ? "已启动" : "失败")")
-            return ok
+        // 已在 mem 队列则同步跑；在主线程则改异步，避免 mem↔main 互相 sync 死锁
+        if DispatchQueue.getSpecific(key: Self.memQueueKey) != nil || !Thread.isMainThread {
+            return run()
         }
-        releaseUnusedMemory(reason: reason)
-        refreshMemBaseline()
-        var msg = "已重启 · \(reason)"
-        if let detail, !detail.isEmpty { msg += " · \(detail)" }
-        notify(msg)
+        memWorkQueue.async { _ = run() }
         return true
     }
 
     private func handleControlAPI(path: String, query: [String: String]) -> Data {
         switch path {
         case "/api/control/stop":
-            DispatchQueue.main.async { [weak self] in self?.stop() }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.stop() }
             return jsonOK(["action": "stop"])
         case "/api/control/restart":
             // hard=1 → 先把服务交给 Helper，确认听口后再 exit；失败则软恢复。
@@ -472,12 +536,12 @@ final class BaseRuntime {
                 HelperLauncher.terminateHelper()
                 usleep(200_000)
                 MemoryGuard.shared.markWaitingIdle()
-                DispatchQueue.main.async { [weak self] in
+                memWorkQueue.async { [weak self] in
                     _ = self?.softRestart(reason: "control-hard-fallback")
                 }
                 return jsonOK(["action": "restart", "mode": "soft", "handedOff": false])
             }
-            DispatchQueue.main.async { [weak self] in
+            memWorkQueue.async { [weak self] in
                 _ = self?.softRestart(reason: "control")
             }
             return jsonOK(["action": "restart", "mode": "soft"])
@@ -514,6 +578,7 @@ final class BaseRuntime {
         }
     }
 
+    /// 可在后台线程调用。清端口/usleep 很重，调用方勿再 main.sync 包一层。
     @discardableResult
     func start(notifyStatus: Bool = true) -> Bool {
         guard !isRunning else { return true }
@@ -534,10 +599,11 @@ final class BaseRuntime {
             BackgroundKeepAlive.shared.start()
             setStreamingActive(false)
             refreshMemBaseline()
+            memCreepSoftFailStreak = 0
             if notifyStatus {
                 notify(startupMessage(retired: retired.killed, extra: nil))
             }
-            startOrientationWatch()
+            runOnMainSync { self.startOrientationWatch() }
             return true
         } catch {
             let freed = PortOccupancy.freePort(port)
@@ -556,10 +622,11 @@ final class BaseRuntime {
                 BackgroundKeepAlive.shared.start()
                 setStreamingActive(false)
                 refreshMemBaseline()
+                memCreepSoftFailStreak = 0
                 if notifyStatus {
                     notify(startupMessage(retired: retired.killed + freed.killed, extra: "二次清理后启动 ✓"))
                 }
-                startOrientationWatch()
+                runOnMainSync { self.startOrientationWatch() }
                 return true
             } catch {
                 if notifyStatus {
@@ -572,7 +639,7 @@ final class BaseRuntime {
 
     func stop() {
         guard isRunning else { return }
-        stopOrientationWatch()
+        runOnMainSync { self.stopOrientationWatch() }
         capture.stop(releasePool: true)
         publisher.detachAll()
         controlHub.detachAll()
@@ -582,6 +649,14 @@ final class BaseRuntime {
         MemoryGuard.shared.stop()
         BackgroundKeepAlive.shared.stop()
         notify("服务已停止")
+    }
+
+    private func runOnMainSync(_ body: () -> Void) {
+        if Thread.isMainThread {
+            body()
+        } else {
+            DispatchQueue.main.sync(execute: body)
+        }
     }
 
     private func startOrientationWatch() {
@@ -597,9 +672,24 @@ final class BaseRuntime {
         // 后台时 orientation 通知常丢；轮询物理朝向（跟前台横屏 App，不是本 App 的 scene）
         let poll = DispatchSource.makeTimerSource(queue: .main)
         poll.schedule(deadline: .now() + 0.5, repeating: 0.75)
-        poll.setEventHandler { [weak self] in self?.publishCurrentOrientation() }
+        poll.setEventHandler { [weak self] in self?.pollOrientationIfNeeded() }
         poll.resume()
         orientationPoll = poll
+        publishCurrentOrientation()
+    }
+
+    /// 无视频且无控制时降频到约 5s，减轻空闲主线程与内存爬升
+    private func pollOrientationIfNeeded() {
+        let idle = publisher.sessionCounts.clients <= 0 && controlHub.sessionCount <= 0
+        if idle {
+            let now = Date()
+            if let last = lastIdleOrientationPollAt, now.timeIntervalSince(last) < 5 {
+                return
+            }
+            lastIdleOrientationPollAt = now
+        } else {
+            lastIdleOrientationPollAt = nil
+        }
         publishCurrentOrientation()
     }
 

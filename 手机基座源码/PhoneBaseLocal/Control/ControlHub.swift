@@ -15,6 +15,13 @@ final class ControlHub {
     private var sessions: [WebSocketSession] = []
     var latestFrameTimestampUs: UInt64 = 0
 
+    /// 控制通道会话数（空闲时放慢 orientation 轮询）
+    var sessionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
+    }
+
     init(
         deviceId: String,
         width: Int,

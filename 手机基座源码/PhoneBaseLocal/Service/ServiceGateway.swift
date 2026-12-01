@@ -128,11 +128,8 @@ final class ServiceGateway {
         // 主进程让出口，交给 Helper 常驻听 11019
         if BaseRuntime.shared.isRunning {
             AppRunLog.shared.append("开服：主进程让出口给 Helper")
-            if Thread.isMainThread {
-                BaseRuntime.shared.stop()
-            } else {
-                DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-            }
+            // start/stop 已可在后台跑；勿 main.sync 把清端口拖上主线程
+            BaseRuntime.shared.stop()
             usleep(200_000)
         }
         if isStale(myEpoch) { return false }
@@ -211,26 +208,13 @@ final class ServiceGateway {
         }
         if isStale(myEpoch) { return false }
 
-        let localOk: Bool = {
-            if Thread.isMainThread {
-                return BaseRuntime.shared.start(notifyStatus: true)
-            }
-            var result = false
-            DispatchQueue.main.sync {
-                result = BaseRuntime.shared.start(notifyStatus: true)
-            }
-            return result
-        }()
+        let localOk = BaseRuntime.shared.start(notifyStatus: true)
 
         lock.lock()
         if userStopped || epoch != myEpoch {
             lock.unlock()
             if localOk {
-                if Thread.isMainThread {
-                    BaseRuntime.shared.stop()
-                } else {
-                    DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-                }
+                BaseRuntime.shared.stop()
             }
             return false
         }
@@ -279,11 +263,7 @@ final class ServiceGateway {
 
         AppRunLog.shared.append("交回 Helper · \(reason)")
         if BaseRuntime.shared.isRunning {
-            if Thread.isMainThread {
-                BaseRuntime.shared.stop()
-            } else {
-                DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-            }
+            BaseRuntime.shared.stop()
             usleep(200_000)
         }
 
@@ -316,16 +296,7 @@ final class ServiceGateway {
         )
         HelperLauncher.terminateHelper()
         usleep(100_000)
-        let restored: Bool = {
-            if Thread.isMainThread {
-                return BaseRuntime.shared.start(notifyStatus: true)
-            }
-            var result = false
-            DispatchQueue.main.sync {
-                result = BaseRuntime.shared.start(notifyStatus: true)
-            }
-            return result
-        }()
+        let restored = BaseRuntime.shared.start(notifyStatus: true)
         lock.lock()
         if !userStopped {
             cachedRunning = restored
@@ -360,11 +331,7 @@ final class ServiceGateway {
 
             HelperLauncher.terminateHelper()
             if BaseRuntime.shared.isRunning {
-                if Thread.isMainThread {
-                    BaseRuntime.shared.stop()
-                } else {
-                    DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-                }
+                BaseRuntime.shared.stop()
             }
             DispatchQueue.main.async {
                 self.lock.lock()

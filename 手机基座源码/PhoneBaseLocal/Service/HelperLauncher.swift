@@ -131,11 +131,7 @@ enum HelperLauncher {
         // 主进程占口时先停，再 spawn Helper，否则 Helper 绑不上 11019 / 没有 Supervisor
         if BaseRuntime.shared.isRunning {
             AppRunLog.shared.append("装前武装：主进程让出口给 Helper")
-            if Thread.isMainThread {
-                BaseRuntime.shared.stop()
-            } else {
-                DispatchQueue.main.sync { BaseRuntime.shared.stop() }
-            }
+            BaseRuntime.shared.stop()
             usleep(200_000)
         }
         _ = ensureRunning(postUpdate: true, expectVersion: expect)
@@ -144,11 +140,7 @@ enum HelperLauncher {
         // 仅当 Helper 进程也不在时，才回退主进程开服（标记仍保留，装后可能需手动打开）
         if !alive {
             AppRunLog.shared.append("Helper 武装失败，恢复主进程开服（装后请手动打开）")
-            if Thread.isMainThread {
-                _ = BaseRuntime.shared.start(notifyStatus: true)
-            } else {
-                DispatchQueue.main.sync { _ = BaseRuntime.shared.start(notifyStatus: true) }
-            }
+            _ = BaseRuntime.shared.start(notifyStatus: true)
         }
     }
 

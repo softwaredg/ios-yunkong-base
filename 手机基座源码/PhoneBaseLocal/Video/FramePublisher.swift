@@ -304,6 +304,17 @@ final class FramePublisher {
     func recycleEncoder(reason: String) {
         NSLog("[Publisher] recycleEncoder %@", reason)
         lock.lock()
+        // 无观众：只拆 VT，禁止 ensureLane(defaults) 造幽灵车道
+        if clients.isEmpty {
+            let old = Array(lanes.values)
+            lanes.removeAll()
+            pendingEncode = nil
+            encodeScheduled = false
+            refreshSessionSnapLocked()
+            lock.unlock()
+            old.forEach { $0.encoder.stop() }
+            return
+        }
         let profiles = Array(Set(clients.map(\.profile)))
         let old = Array(lanes.values)
         lanes.removeAll()
@@ -318,15 +329,24 @@ final class FramePublisher {
         for p in profiles {
             if let lane = ensureLaneLocked(p) { fresh.append(lane) }
         }
-        if fresh.isEmpty, let lane = ensureLaneLocked(VideoSettingsStore.shared.defaults) {
-            fresh.append(lane)
-        }
         refreshSessionSnapLocked()
         lock.unlock()
         // 先停旧编码器再启新车道，利于 phys_footprint 回落
         old.forEach { $0.encoder.stop() }
         fresh.forEach { $0.startIfNeeded() }
         requestKeyframe()
+    }
+
+    /// 无观众：只拆车道/停 VT，禁止 ensureLane（recycleEncoder 空闲会新建默认车道）。
+    func releaseEncodersIdle() {
+        lock.lock()
+        let old = Array(lanes.values)
+        lanes.removeAll()
+        pendingEncode = nil
+        encodeScheduled = false
+        refreshSessionSnapLocked()
+        lock.unlock()
+        old.forEach { $0.encoder.stop() }
     }
 
     /// 对齐样板 releaseUnusedMemory 的发送侧：丢掉积压帧

@@ -52,7 +52,7 @@ final class DisplayCapture: NSObject {
         self.height = max(2, height - (height % 2))
         super.init()
         resolvePrivateAPIs()
-        _ = preparePool()
+        // 池延到 start()：空闲不粘住 IOSurface footprint
     }
 
     var backendName: String { backend.rawValue }
