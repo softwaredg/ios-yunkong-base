@@ -182,9 +182,12 @@ enum HelperLauncher {
             waitHealthy: waitHealthy,
             // 硬移交：短超时；日常 ensure 用默认 15s
             healthyTimeoutSec: 5,
-            killIfUnhealthy: !waitHealthy
+            // 探活失败必须杀掉：否则 forceServe 僵尸常驻，Supervisor 每 10s 清一次刷屏
+            killIfUnhealthy: true
         )
     }
+
+    private static var lastCullLogAt: Date?
 
     /// Helper 启动时清掉其它 PhoneBaseHelper（本进程除外）。
     static func cullSiblingHelpers() {
@@ -194,8 +197,33 @@ enum HelperLauncher {
             $0.pid != getpid() && isHelperName($0.name)
         }
         guard !before.isEmpty else { return }
-        terminateHelpers(except: getpid())
-        AppRunLog.shared.append("清掉 \(before.count) 只兄弟 Helper")
+        var killed = 0
+        var survivors: [pid_t] = []
+        for p in before {
+            kill(p.pid, SIGTERM)
+            usleep(50_000)
+            kill(p.pid, SIGKILL)
+            usleep(80_000)
+            if kill(p.pid, 0) == 0 {
+                survivors.append(p.pid)
+            } else {
+                killed += 1
+            }
+        }
+        let now = Date()
+        let due: Bool = {
+            guard let last = lastCullLogAt else { return true }
+            return now.timeIntervalSince(last) >= 60
+        }()
+        if killed > 0 {
+            AppRunLog.shared.append("清掉 \(killed) 只兄弟 Helper")
+            lastCullLogAt = now
+        } else if !survivors.isEmpty, due {
+            AppRunLog.shared.append(
+                "兄弟 Helper 杀不掉 \(survivors.count) 只 pid=\(survivors.map(String.init).joined(separator: ","))（可能 uid/权限不同）"
+            )
+            lastCullLogAt = now
+        }
     }
 
     static func terminateHelper() {
@@ -365,17 +393,16 @@ enum HelperLauncher {
                     AppRunLog.shared.append("Helper pid=\(pid) 已退出，健康检查中止")
                     return false
                 }
-                // 主进程仍占口时 Helper 不可能听上：立刻失败，交给调用方软续服
+                // 本进程仍占口时新 Helper 不可能听上：立刻失败并杀掉新进程，交给调用方软续服
                 if BaseRuntime.shared.isRunning {
-                    lastReason = "main-holds-port"
+                    lastReason = "self-holds-port"
                     AppRunLog.shared.append(
-                        "Helper 健康检查中止：主进程仍在听口 pid=\(pid) expect=\(probeExpect.isEmpty ? "any" : probeExpect)"
+                        "Helper 健康检查中止：本进程仍占口 pid=\(pid) expect=\(probeExpect.isEmpty ? "any" : probeExpect)"
                     )
-                    if killIfUnhealthy {
-                        kill(pid, SIGTERM)
-                        usleep(50_000)
-                        kill(pid, SIGKILL)
-                    }
+                    // 占口失败时无论 killIfUnhealthy，都必须清掉刚 spawn 的 forceServe 进程
+                    kill(pid, SIGTERM)
+                    usleep(50_000)
+                    kill(pid, SIGKILL)
                     return false
                 }
                 let probe = tipaProbe(expectVersion: probeExpect)
