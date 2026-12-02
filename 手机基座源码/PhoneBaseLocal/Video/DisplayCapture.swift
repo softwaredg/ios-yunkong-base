@@ -68,26 +68,41 @@ final class DisplayCapture: NSObject {
     }
 
     func start() {
-        stop(releasePool: false)
-        if pool == nil { _ = preparePool() }
-        isActive = true
-        wantsFrames = true
-        frameIndex = 0
-        nextDueUs = 0
-        forceFrame = true
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFramesPerSecond = 60
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-        NSLog("[Capture] start backend=%@ %dx%d fps=%d", backendName, width, height, targetFrameRate)
+        let run = { [self] in
+            self.stop(releasePool: false)
+            if self.pool == nil { _ = self.preparePool() }
+            self.isActive = true
+            self.wantsFrames = true
+            self.frameIndex = 0
+            self.nextDueUs = 0
+            self.forceFrame = true
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            link.preferredFramesPerSecond = 60
+            link.add(to: .main, forMode: .common)
+            self.displayLink = link
+            NSLog("[Capture] start backend=%@ %dx%d fps=%d", self.backendName, self.width, self.height, self.targetFrameRate)
+        }
+        // CADisplayLink 必须挂主 runloop；mem/HTTP 队列调用时跳主线程
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.sync(execute: run)
+        }
     }
 
     func stop(releasePool: Bool = false) {
-        displayLink?.invalidate()
-        displayLink = nil
-        isActive = false
-        if releasePool {
-            pool = nil
+        let run = { [self] in
+            self.displayLink?.invalidate()
+            self.displayLink = nil
+            self.isActive = false
+            if releasePool {
+                self.pool = nil
+            }
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.sync(execute: run)
         }
     }
 

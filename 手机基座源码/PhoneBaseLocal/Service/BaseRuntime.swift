@@ -205,22 +205,31 @@ final class BaseRuntime {
             memBaselineFootprint = fp
         }
         let delta = fp > memBaselineFootprint ? fp - memBaselineFootprint : 0
+        let capOn = capture.isActive
         AppRunLog.shared.append(
-            "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) poolBusy=\(capture.poolBusySkips)"
+            "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) capture=\(capOn ? "on" : "off") poolBusy=\(capture.poolBusySkips)"
         )
         // 有无观众都施压，促 malloc 页回落
         malloc_zone_pressure_relief(nil, 0)
-        // 空闲：拆池 / 清积压 / 停 VT，不启采、不建车道
-        if counts.clients <= 0 {
-            if !capture.isActive {
+        // 空闲：必须停采 + 拆池 / 清积压 / 停 VT（防抖漏停时分钟级兜底）
+        // 动作前再读 clients，避免快照过期误停刚连上的观众
+        let idleNow = publisher.sessionCounts.clients <= 0
+        if idleNow {
+            if capture.isActive {
+                capture.stop(releasePool: true)
+                setStreamingActive(false)
+                AppRunLog.shared.append("空闲兜底 · 强制停采集")
+            } else {
                 capture.releasePixelBufferPool()
             }
             publisher.discardPendingFrames()
             publisher.releaseEncodersIdle()
             PixelBufferScaler.releasePools()
         }
-        // 空闲 8MB / 有观众 48MB；距上次 soft ≥30min → softRestart
-        let creepLimit = counts.clients <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
+        // 空闲 8MB：软重启几乎降不下来，只会抬 baseline 台阶涨 → 直接硬交班换进程
+        // 有观众 48MB：仍走 soft（不断流）
+        let clientsNow = publisher.sessionCounts.clients
+        let creepLimit = clientsNow <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
         if delta >= creepLimit {
             let cooled: Bool
             if let last = lastMemCreepSoftAt {
@@ -230,11 +239,19 @@ final class BaseRuntime {
             }
             if cooled {
                 lastMemCreepSoftAt = now
-                AppRunLog.shared.append(
-                    "mem-creep · softRestart delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(counts.clients)"
-                )
-                // softRestart 内部决定是否 rebaseline / 失败硬退；此处勿无条件抬 baseline
-                _ = softRestart(reason: "mem-creep", detail: "delta=\(delta)", note: true)
+                // 再确认一次：硬退前若已有观众，改 soft，避免闪断误杀
+                let clientsFinal = publisher.sessionCounts.clients
+                if clientsFinal <= 0 {
+                    AppRunLog.shared.append(
+                        "mem-creep · hardExit(idle) delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint)"
+                    )
+                    hardExitForMemory(bytes: fp, reason: "mem-creep-idle")
+                } else {
+                    AppRunLog.shared.append(
+                        "mem-creep · softRestart delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(clientsFinal)"
+                    )
+                    _ = softRestart(reason: "mem-creep", detail: "delta=\(delta)", note: true)
+                }
             }
         }
     }
@@ -487,7 +504,11 @@ final class BaseRuntime {
                 || after + self.memCreepIdleDeltaBytes / 2 <= max(self.memBaselineFootprint, 1)
             if reclaimed {
                 self.memCreepSoftFailStreak = 0
-                self.refreshMemBaseline()
+                // 只允许基线下降或持平，禁止「假回收」把基线抬到高水位
+                let next = MemoryGuard.physFootprint()
+                if self.memBaselineFootprint == 0 || next <= self.memBaselineFootprint {
+                    self.memBaselineFootprint = next
+                }
                 var msg = "已重启 · \(reason)"
                 if let detail, !detail.isEmpty { msg += " · \(detail)" }
                 msg += " · drop=\(dropped)"

@@ -519,8 +519,12 @@ final class FramePublisher {
 }
 
 enum PixelBufferScaler {
-    private static let ci = CIContext(options: [.useSoftwareRenderer: false])
     private static let lock = NSLock()
+    /// 关掉中间缓存，避免空闲后 Metal/CI 仍占 phys_footprint
+    private static var ci = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+    ])
     /// 按尺寸复用池，避免每帧 CVPixelBufferCreate 顶高 phys_footprint
     private static var pools: [Int64: CVPixelBufferPool] = [:]
 
@@ -532,14 +536,21 @@ enum PixelBufferScaler {
         let sx = CGFloat(w) / CGFloat(CVPixelBufferGetWidth(src))
         let sy = CGFloat(h) / CGFloat(CVPixelBufferGetHeight(src))
         let scaled = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-        ci.render(scaled, to: dst)
+        lock.lock()
+        let ctx = ci
+        lock.unlock()
+        ctx.render(scaled, to: dst)
         return dst
     }
 
-    /// 空闲停采时丢掉缩放池，配合 capture 拆池回落 footprint
+    /// 空闲停采时丢掉缩放池，并重建 CIContext，配合 capture 拆池回落 footprint
     static func releasePools() {
         lock.lock()
         pools.removeAll(keepingCapacity: false)
+        ci = CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false,
+        ])
         lock.unlock()
     }
 
