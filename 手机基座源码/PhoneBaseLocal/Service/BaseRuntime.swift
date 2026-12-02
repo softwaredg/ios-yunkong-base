@@ -102,6 +102,7 @@ final class BaseRuntime {
             }
             srv.onAccepted = { [weak self] count, ip in
                 guard let self else { return }
+                PcAgentPeers.note(ip)
                 let tag = listenPort == self.usbPort ? "USB" : "LAN"
                 // 探活/info 也会 accept：只刷新顶栏，不写运行日志（避免刷屏）
                 self.onStatus?("有连接 #\(count) \(tag)")

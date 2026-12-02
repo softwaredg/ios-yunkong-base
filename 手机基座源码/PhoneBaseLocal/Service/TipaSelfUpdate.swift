@@ -94,6 +94,88 @@ enum TipaSelfUpdate {
     }
 
     static func check(completion: @escaping (CheckResult) -> Void) {
+        // 1) 先问连过的 PC：本机 tipa 下好了没 → 优先局域网包
+        // 2) 问不到 / 没下好 → 再走 CDN 清单（手机自己从服务器下）
+        askPcReady { pcResult in
+            if let pcResult {
+                completion(pcResult)
+                return
+            }
+            fetchCdnManifest(completion: completion)
+        }
+    }
+
+    /// 问 PC `/api/tipa/ready`；有更新且给了可装 URL 才返回 available。
+    private static func askPcReady(completion: @escaping (CheckResult?) -> Void) {
+        let peers = PcAgentPeers.candidates()
+        guard !peers.isEmpty else {
+            completion(nil)
+            return
+        }
+        let local = localVersion
+        func tryAt(_ index: Int) {
+            if index >= peers.count {
+                completion(nil)
+                return
+            }
+            let ip = peers[index]
+            guard let url = URL(string: "http://\(ip):8787/api/tipa/ready") else {
+                tryAt(index + 1)
+                return
+            }
+            var req = URLRequest(url: url, timeoutInterval: 1.8)
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, let data, !data.isEmpty,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else {
+                    DispatchQueue.global().async { tryAt(index + 1) }
+                    return
+                }
+                func str(_ key: String) -> String {
+                    if let s = obj[key] as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if let n = obj[key] as? NSNumber { return n.stringValue }
+                    return ""
+                }
+                let version = str("version")
+                let ready = (obj["ready"] as? Bool) ?? false
+                let lanUrl = str("lanUrl")
+                let cdnUrl = str("cdnUrl")
+                let notes = str("notes")
+                guard !version.isEmpty else {
+                    DispatchQueue.global().async { tryAt(index + 1) }
+                    return
+                }
+                if cmpVer(version, local) <= 0 {
+                    DispatchQueue.main.async {
+                        completion(.upToDate(local: local, remote: version))
+                    }
+                    return
+                }
+                // PC 已下好且有局域网地址 → 优先 LAN；否则用 CDN（手机自己下）
+                let pick: String
+                if ready, lanUrl.hasPrefix("http://") || lanUrl.hasPrefix("https://") {
+                    pick = lanUrl
+                } else if cdnUrl.hasPrefix("https://") || cdnUrl.hasPrefix("http://") {
+                    pick = cdnUrl
+                } else {
+                    DispatchQueue.global().async { tryAt(index + 1) }
+                    return
+                }
+                let m = Manifest(version: version, url: pick, notes: notes)
+                DispatchQueue.main.async {
+                    AppRunLog.shared.append(
+                        "检查更新经 PC \(ip) ready=\(ready ? 1 : 0) via=\(pick.hasPrefix("http://") && pick.contains(":8787") ? "LAN" : "CDN") ver=\(version)"
+                    )
+                    completion(.available(local: local, manifest: m))
+                }
+            }.resume()
+        }
+        tryAt(0)
+    }
+
+    private static func fetchCdnManifest(completion: @escaping (CheckResult) -> Void) {
         var req = URLRequest(url: manifestURL, timeoutInterval: 4)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         URLSession.shared.dataTask(with: req) { data, resp, err in
@@ -119,7 +201,7 @@ enum TipaSelfUpdate {
             let version = str("version")
             let url = str("url")
             let notes = str("notes")
-            guard !version.isEmpty, url.hasPrefix("https://") else {
+            guard !version.isEmpty, url.hasPrefix("https://") || url.hasPrefix("http://") else {
                 DispatchQueue.main.async { completion(.failed("清单无效")) }
                 return
             }
