@@ -33,10 +33,7 @@ final class BaseRuntime {
     /// 探活会狂 accept：运行日志按 key 强节流；日常 HTTP 探测不再逐条记
     private var lastConnLogAt: [String: Date] = [:]
     private let connLogMinInterval: TimeInterval = 120
-    /// memory-guard 软续服连击：多次仍超硬阈才硬退；≥800MB 一票否决
-    private var memHardStreak = 0
-    private let memSoftBeforeHard = 5
-    /// ≥800MB 一票否决：跳过软重启直接硬退
+    /// ≥800MB 一票否决：直接硬退（清内存不再走软续服连击）
     private let memVetoBytes: UInt64 = 800 * 1024 * 1024
     private var memMetricsTimer: DispatchSourceTimer?
     private var lastMemMetricsAt: Date?
@@ -47,16 +44,16 @@ final class BaseRuntime {
         return q
     }()
     private static let memQueueKey = DispatchSpecificKey<UInt8>()
-    /// 启动 / soft 后的 footprint 基线；慢爬超阈值则 softRestart
+    /// 启动 / soft 后的 footprint 基线；慢爬超阈值则硬交班
     private var memBaselineFootprint: UInt64 = 0
     private var lastMemCreepSoftAt: Date?
-    /// soft 回收失败连击 → 硬重启（避免只抬 baseline）
+    /// softRestart（硬退失败兜底 / 控制软重启）回收失败连击 → 再硬退
     private var memCreepSoftFailStreak = 0
     private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
     private let memCreepSoftFailBeforeHard = 2
-    /// 有观众时慢爬阈值（避免播着乱 soft）
+    /// 有观众时慢爬阈值 → 硬交班
     private let memCreepDeltaBytes: UInt64 = 48 * 1024 * 1024
-    /// 空闲 clients=0：日志可见 ~150KB/min 慢爬，48MB 永远够不着 → 8MB 触发 soft
+    /// 空闲 clients=0：~150KB/min 慢爬，8MB 触发硬交班
     private let memCreepIdleDeltaBytes: UInt64 = 8 * 1024 * 1024
     private let memCreepMinInterval: TimeInterval = 30 * 60
     private var lastIdleOrientationPollAt: Date?
@@ -164,7 +161,6 @@ final class BaseRuntime {
         }
         MemoryGuard.shared.onRecovered = { [weak self] in
             self?.memWorkQueue.async {
-                self?.memHardStreak = 0
                 VideoSettingsStore.shared.setPressureTrimmed(false)
                 self?.syncCaptureRateFromSettings()
                 self?.publisher.applyDefaultsFromSettings()
@@ -226,8 +222,7 @@ final class BaseRuntime {
             publisher.releaseEncodersIdle()
             PixelBufferScaler.releasePools()
         }
-        // 空闲 8MB：软重启几乎降不下来，只会抬 baseline 台阶涨 → 直接硬交班换进程
-        // 有观众 48MB：仍走 soft（不断流）
+        // 空闲 8MB / 有观众 48MB：软重启实践中 footprint 常不降 → 一律硬交班换进程
         let clientsNow = publisher.sessionCounts.clients
         let creepLimit = clientsNow <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
         if delta >= creepLimit {
@@ -239,19 +234,12 @@ final class BaseRuntime {
             }
             if cooled {
                 lastMemCreepSoftAt = now
-                // 再确认一次：硬退前若已有观众，改 soft，避免闪断误杀
                 let clientsFinal = publisher.sessionCounts.clients
-                if clientsFinal <= 0 {
-                    AppRunLog.shared.append(
-                        "mem-creep · hardExit(idle) delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint)"
-                    )
-                    hardExitForMemory(bytes: fp, reason: "mem-creep-idle")
-                } else {
-                    AppRunLog.shared.append(
-                        "mem-creep · softRestart delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(clientsFinal)"
-                    )
-                    _ = softRestart(reason: "mem-creep", detail: "delta=\(delta)", note: true)
-                }
+                let why = clientsFinal <= 0 ? "mem-creep-idle" : "mem-creep-live"
+                AppRunLog.shared.append(
+                    "mem-creep · hardExit(\(clientsFinal <= 0 ? "idle" : "live")) delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(clientsFinal)"
+                )
+                hardExitForMemory(bytes: fp, reason: why)
             }
         }
     }
@@ -268,7 +256,6 @@ final class BaseRuntime {
         }
         notify("内存偏高 · 已压画质(有效档) 30fps/3Mbps/720 footprint=\(bytes)")
         releaseUnusedMemory(reason: "trim")
-        memHardStreak = 0
     }
 
     /// 对齐样板 releaseUnusedMemory：拆池、清编码器积压、向 malloc 施压。
@@ -356,7 +343,7 @@ final class BaseRuntime {
     private func hardExitForMemory(bytes: UInt64, reason: String) {
         MemoryGuard.shared.markRestarting()
         notify(
-            "内存仍高 · 硬重启并由看门狗拉起 footprint=\(bytes) reason=\(reason) streak=\(memHardStreak)"
+            "内存仍高 · 硬重启并由看门狗拉起 footprint=\(bytes) reason=\(reason)"
         )
         MemoryGuard.shared.noteRestart(reason: reason)
         // 对齐样板 scheduleRestart → 听口完成再 shutdownWithCode：
@@ -371,13 +358,13 @@ final class BaseRuntime {
         }
         let tipaOk = HelperLauncher.tipaHealthy(expectVersion: "")
         AppRunLog.shared.append(
-            "硬重启移交失败 · 主进程软恢复续服 reason=\(reason) footprint=\(bytes) streak=\(memHardStreak) tipaHealthy=\(tipaOk ? 1 : 0)"
+            "硬重启移交失败 · 主进程软恢复续服 reason=\(reason) footprint=\(bytes) tipaHealthy=\(tipaOk ? 1 : 0)"
         )
         AppRunLog.shared.flush()
         HelperLauncher.terminateHelper()
         usleep(200_000)
         MemoryGuard.shared.markWaitingIdle()
-        memHardStreak = 0
+        // 硬交班失败才软续服保活（不指望它清内存）
         if isRunning {
             _ = softRestart(reason: "memory-guard-hard-fallback", note: false)
         } else {
@@ -386,7 +373,7 @@ final class BaseRuntime {
         }
     }
 
-    /// 硬阈：release 软续服（不断听口）→ 多次仍超 / 800MB veto 才硬退。
+    /// 硬阈：先压画质 trim 一次；仍超限或 ≥800MB → 直接硬交班（软重启清不掉台阶内存）。
     private func handleMemoryHard(bytes: UInt64) {
         if !VideoSettingsStore.shared.isPressureTrimmed {
             handleMemoryTrim(bytes: bytes)
@@ -399,24 +386,19 @@ final class BaseRuntime {
             MemoryGuard.shared.markWaitingIdle()
             return
         }
-        memHardStreak += 1
         releaseUnusedMemory(reason: "memory-guard")
         let after = MemoryGuard.physFootprint()
         if after >= memVetoBytes {
             hardExitForMemory(bytes: after, reason: "memory-guard-veto-800")
             return
         }
-        // 软续服优先：拆池/重建编码器但保持 HTTP/WS，避免客户长空窗
-        MemoryGuard.shared.noteRestart(reason: "memory-guard-soft-ok")
-        notify("已软续服 · memory-guard · footprint=\(bytes)→\(after) streak=\(memHardStreak)")
-        logMemMetricsIfDue()
         if after < MemoryGuard.shared.memoryLimitBytes {
-            memHardStreak = 0
+            notify("内存回落 · memory-guard · footprint=\(bytes)→\(after)")
+            logMemMetricsIfDue()
             return
         }
-        if memHardStreak >= memSoftBeforeHard {
-            hardExitForMemory(bytes: after, reason: "memory-guard-hard")
-        }
+        // 拆池后仍超硬阈：直接硬退换进程（不再 soft 连击拖延）
+        hardExitForMemory(bytes: after, reason: "memory-guard-hard")
     }
 
     private func handleRunLog(method: String, path: String) -> Data {
@@ -519,7 +501,9 @@ final class BaseRuntime {
             AppRunLog.shared.append(
                 "softRestart 回收不足 · \(reason) before=\(before) after=\(after) drop=\(dropped) streak=\(self.memCreepSoftFailStreak)"
             )
-            if self.memCreepSoftFailStreak >= self.memCreepSoftFailBeforeHard {
+            // 硬交班失败兜底的 soft 不得再 escalate hard，避免 hard↔soft 递归
+            if reason != "memory-guard-hard-fallback",
+               self.memCreepSoftFailStreak >= self.memCreepSoftFailBeforeHard {
                 self.hardExitForMemory(bytes: after, reason: "mem-creep-soft-fail")
                 return false
             }
