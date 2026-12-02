@@ -57,9 +57,23 @@ enum HelperLauncher {
         gate.lock()
         defer { gate.unlock() }
         let expect = expectVersion.isEmpty ? TipaSelfUpdate.localVersion : expectVersion
+        // 装前武装：必须重拉「包外副本」Helper，不能复用仍占着 .app 的旧进程（否则巨魔 178）
+        if postUpdate {
+            if BaseRuntime.shared.isRunning {
+                NSLog("[HelperLauncher] refuse postUpdate spawn: in-process BaseRuntime holds port")
+                AppRunLog.shared.append("拒绝装前武装：主进程仍占 11019")
+                return false
+            }
+            terminateHelpers(except: getpid())
+            return spawnHelper(
+                postUpdate: true,
+                expectVersion: expect,
+                waitHealthy: true
+            )
+        }
         // 标记只由 armPostUpdate 写，避免取消安装 clear 后被 ensureRunning 写回
-        // 装前武装 / pending：只要求 Helper 在听；装后正常 ensure 才按本机版本踢旧进程
-        let healthyExpect = (postUpdate || expect == "pending") ? "" : expect
+        // pending：只要求 Helper 在听；装后正常 ensure 才按本机版本踢旧进程
+        let healthyExpect = expect == "pending" ? "" : expect
         // 必须是 Helper 进程在听，且主进程未占口
         if !BaseRuntime.shared.isRunning, isHelperAlive(), tipaHealthy(expectVersion: healthyExpect) {
             // 多只 Helper 并行时旧 Supervisor 仍会「拉回界面」；只留一只
@@ -120,17 +134,24 @@ enum HelperLauncher {
         UpdateMarker.write(expectVersion: expect, baselineLocal: TipaSelfUpdate.localVersion)
         // 装完必须自动开服（不强开主 UI）
         ServeIntent.set(true)
-        // 已在 Helper 内：只写标记，Supervisor 静默交接新 Helper；切勿 stop 自己 / 勿拉主 UI
+        // 已在 Helper 内：若仍跑在 .app 里，先拉包外副本再退出自己，否则巨魔 178
         if ProcessRole.isHelper {
-            AppRunLog.shared.append("已武装装后静默拉起（本进程即 Helper）expect=\(expect)")
+            let selfPath = ProcessInfo.processInfo.arguments.first ?? ""
+            let inBundle = selfPath.hasPrefix(Bundle.main.bundlePath + "/")
+            if inBundle {
+                AppRunLog.shared.append("装前 Helper 在包内，改拉缓存副本后退出 expect=\(expect)")
+                _ = ensureRunning(postUpdate: true, expectVersion: expect)
+                // 让出包内文件给巨魔拷贝
+                DispatchQueue.global(qos: .userInitiated).async {
+                    usleep(300_000)
+                    exit(0)
+                }
+            } else {
+                AppRunLog.shared.append("已武装装后静默拉起（本进程已是包外 Helper）expect=\(expect)")
+            }
             return
         }
-        // 装后拉起只要求 Helper 进程在（Supervisor 已跑）；听口与否不挡武装
-        if !BaseRuntime.shared.isRunning, isHelperAlive() {
-            AppRunLog.shared.append("已武装装后拉起（Helper 仍在）expect=\(expect)")
-            return
-        }
-        // 主进程占口时先停，再 spawn Helper，否则 Helper 绑不上 11019 / 没有 Supervisor
+        // 主进程占口时先停，再 spawn 包外 Helper，否则 Helper 绑不上 11019 / 没有 Supervisor
         if BaseRuntime.shared.isRunning {
             AppRunLog.shared.append("装前武装：主进程让出口给 Helper")
             BaseRuntime.shared.stop()
@@ -195,6 +216,25 @@ enum HelperLauncher {
         }
     }
 
+    /// 装 tipa 前把 Helper 拷到 Caches 再跑，避免巨魔替换 .app 时文件被占 → Install Error 178。
+    private static func stagedInstallHelperPath(from exec: String) -> String? {
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dest = caches.appendingPathComponent("PhoneBaseHelper.installing").path
+        do {
+            if fm.fileExists(atPath: dest) {
+                try fm.removeItem(atPath: dest)
+            }
+            try fm.copyItem(atPath: exec, toPath: dest)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest)
+            return dest
+        } catch {
+            NSLog("[HelperLauncher] stage helper failed: %@", error.localizedDescription)
+            AppRunLog.shared.append("拷贝装前 Helper 失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
     @discardableResult
     private static func spawnHelper(
         postUpdate: Bool,
@@ -211,8 +251,21 @@ enum HelperLauncher {
             AppRunLog.shared.append("缺少 PhoneBaseHelper，无法拉起服务")
             return false
         }
+        // 装前武装必须跑包外副本，否则巨魔删/拷 .app 会 Failed to copy app bundle (178)
+        let runPath: String
+        if postUpdate {
+            if let staged = stagedInstallHelperPath(from: exec) {
+                runPath = staged
+                AppRunLog.shared.append("装前 Helper 使用缓存副本（防 178）")
+            } else {
+                AppRunLog.shared.append("装前无法拷贝 Helper，仍用包内路径（可能触发巨魔 178）")
+                runPath = exec
+            }
+        } else {
+            runPath = exec
+        }
         var pid: pid_t = 0
-        var argv = cStringArray([exec])
+        var argv = cStringArray([runPath])
         defer { freeCStringArray(argv) }
         var envList: [String] = []
         for (k, v) in ProcessInfo.processInfo.environment
@@ -270,7 +323,7 @@ enum HelperLauncher {
 
         let rc = argv.withUnsafeMutableBufferPointer { argBuf in
             envp.withUnsafeMutableBufferPointer { envBuf in
-                posix_spawn(&pid, exec, nil, &attr, argBuf.baseAddress, envBuf.baseAddress)
+                posix_spawn(&pid, runPath, nil, &attr, argBuf.baseAddress, envBuf.baseAddress)
             }
         }
         if rc != 0 {
