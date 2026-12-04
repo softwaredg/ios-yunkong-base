@@ -89,6 +89,8 @@ final class BaseRuntime {
             "deviceId": cachedDeviceId,
             "port": String(port),
         ]
+        // Bonjour/mDNS 在部分机型上空闲也会顶 phys_footprint；LAN 已有 IP:11019
+        server.advertiseBonjour = false
         usbServer = LocalHTTPServer(port: usbPort)
         usbServer.advertiseBonjour = false
 
@@ -174,7 +176,7 @@ final class BaseRuntime {
         }
         syncCaptureRateFromSettings()
         startMemMetricsTimer()
-        InterfaceOrientationWatch.bootstrap()
+        // FBSOrientationObserver 延到真正读朝向时再 bootstrap
     }
 
     /// 长连诊断：clients/lanes/footprint，便于确认泄漏是否收敛
@@ -206,10 +208,9 @@ final class BaseRuntime {
         AppRunLog.shared.append(
             "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) capture=\(capOn ? "on" : "off") poolBusy=\(capture.poolBusySkips)"
         )
-        // 有无观众都施压，促 malloc 页回落
-        malloc_zone_pressure_relief(nil, 0)
         // 空闲：必须停采 + 拆池 / 清积压 / 停 VT（防抖漏停时分钟级兜底）
         // 动作前再读 clients，避免快照过期误停刚连上的观众
+        // 勿每分钟 malloc_zone_pressure_relief：实测与 idle ~160KB/min 爬升同在，先拿掉验证
         let idleNow = publisher.sessionCounts.clients <= 0
         if idleNow {
             if capture.isActive {
@@ -220,7 +221,6 @@ final class BaseRuntime {
             }
             publisher.discardPendingFrames()
             publisher.releaseEncodersIdle()
-            // 勿每分钟 releasePools：会 new Metal CIContext，空闲反而爬 footprint
         }
         // 空闲 8MB / 有观众 48MB：软重启实践中 footprint 常不降 → 一律硬交班换进程
         let clientsNow = publisher.sessionCounts.clients
