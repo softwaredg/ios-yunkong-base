@@ -15,7 +15,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         window.makeKeyAndVisible()
         self.window = window
 
-        LocalNetworkPermission.shared.requestIfNeeded()
+        if !ProcessRole.isHelper {
+            LocalNetworkPermission.shared.requestIfNeeded()
+        }
         BackgroundKeepAlive.shared.start()
 
         // 主 UI 不绑 11019；按本机版本拉起/替换 Helper（装后会踢掉旧二进制）
