@@ -88,9 +88,9 @@ final class HelperSupervisor {
                 continue
             }
 
-            // 日常：勿拉主 UI；约每 10s 清兄弟僵尸（重复 spawn / 内存守卫会堆多只）
+            // 日常：勿拉主 UI。兄弟清理改为少见（约 5min）：KERN_PROC_ALL 每 10s 一次会顶 phys_footprint
             cullTicks += 1
-            if BaseRuntime.shared.isRunning, cullTicks >= 20 {
+            if BaseRuntime.shared.isRunning, cullTicks >= 600 {
                 cullTicks = 0
                 HelperLauncher.cullSiblingHelpers()
             }
