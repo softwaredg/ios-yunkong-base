@@ -101,7 +101,8 @@ final class MemoryGuard {
         if !automatic { state = "disabled" }
         if timer != nil { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 5, repeating: 5)
+        // 5s→30s：高频 task_info/状态机对 idle footprint 无益
+        t.schedule(deadline: .now() + 30, repeating: 30)
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         timer = t
