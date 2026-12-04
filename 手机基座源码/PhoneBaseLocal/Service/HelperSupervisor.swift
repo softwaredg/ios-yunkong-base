@@ -88,13 +88,13 @@ final class HelperSupervisor {
                 continue
             }
 
-            // 日常：勿拉主 UI。兄弟清理改为少见（约 5min）：KERN_PROC_ALL 每 10s 一次会顶 phys_footprint
+            // 日常：勿拉主 UI。无装后标记时 5s 一拍（少碰文件/枚举）；有标记仍 0.5s
             cullTicks += 1
-            if BaseRuntime.shared.isRunning, cullTicks >= 600 {
+            if BaseRuntime.shared.isRunning, cullTicks >= (shouldArm ? 600 : 60) {
                 cullTicks = 0
                 HelperLauncher.cullSiblingHelpers()
             }
-            usleep(500_000)
+            usleep(shouldArm ? 500_000 : 5_000_000)
         }
     }
 
