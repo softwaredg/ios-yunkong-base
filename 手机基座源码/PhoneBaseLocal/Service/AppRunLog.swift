@@ -62,14 +62,17 @@ final class AppRunLog {
         }
     }
 
-    func clear() {
+    func clear(message: String = "日志已清空") {
         queue.sync {
             lines.removeAll(keepingCapacity: true)
             pending.removeAll(keepingCapacity: true)
             if let url = fileURL {
                 try? "".write(to: url, atomically: true, encoding: .utf8)
             }
-            appendLocked("日志已清空")
+            let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !msg.isEmpty {
+                appendLocked(msg)
+            }
             persistLockedNow()
         }
     }
