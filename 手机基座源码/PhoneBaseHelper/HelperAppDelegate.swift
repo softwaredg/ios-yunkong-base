@@ -50,9 +50,7 @@ final class HelperAppDelegate: UIResponder, UIApplicationDelegate {
     func applicationDidEnterBackground(_ application: UIApplication) {
         AppRunLog.shared.append("Helper 进入后台")
         BackgroundKeepAlive.shared.start()
-        if BaseRuntime.shared.isRunning {
-            BaseRuntime.shared.setStreamingActive(true)
-        }
+        // 无视频观众时勿 wantsFrames=true（否则空闲仍武装采集路径）
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
@@ -62,8 +60,5 @@ final class HelperAppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         BackgroundKeepAlive.shared.start()
-        if BaseRuntime.shared.isRunning {
-            BaseRuntime.shared.setStreamingActive(true)
-        }
     }
 }
