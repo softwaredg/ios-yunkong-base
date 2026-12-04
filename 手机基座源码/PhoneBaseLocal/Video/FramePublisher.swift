@@ -543,14 +543,10 @@ enum PixelBufferScaler {
         return dst
     }
 
-    /// 空闲停采时丢掉缩放池，并重建 CIContext，配合 capture 拆池回落 footprint
+    /// 空闲停采时丢掉缩放池。不重建 CIContext（每分钟 new Metal 上下文会顶 footprint）。
     static func releasePools() {
         lock.lock()
         pools.removeAll(keepingCapacity: false)
-        ci = CIContext(options: [
-            .useSoftwareRenderer: false,
-            .cacheIntermediates: false,
-        ])
         lock.unlock()
     }
 
