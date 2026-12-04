@@ -51,11 +51,14 @@ final class BaseRuntime {
     private var memCreepSoftFailStreak = 0
     private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
     private let memCreepSoftFailBeforeHard = 2
-    /// 有观众时慢爬阈值 → 硬交班
-    private let memCreepDeltaBytes: UInt64 = 48 * 1024 * 1024
-    /// 空闲 clients=0：~150KB/min 慢爬，8MB 触发硬交班
-    private let memCreepIdleDeltaBytes: UInt64 = 8 * 1024 * 1024
+    /// 有观众时慢爬阈值 → 硬交班（相对本场开播基线）
+    private let memCreepDeltaBytes: UInt64 = 24 * 1024 * 1024
+    /// 空闲 clients=0：停采后重定基线，再爬 4MB 硬交班（约 27KB/min → ~2.5h）
+    private let memCreepIdleDeltaBytes: UInt64 = 4 * 1024 * 1024
     private let memCreepMinInterval: TimeInterval = 30 * 60
+    /// 0→有观众 / 有观众→0 后各重定一次基线，避免 delta 从开机值虚高
+    private var memBaselineAwaitIdleRebase = false
+    private var memBaselineAwaitLiveRebase = false
     private var lastIdleOrientationPollAt: Date?
 
     private init() {
@@ -199,15 +202,10 @@ final class BaseRuntime {
         if let last = lastMemMetricsAt, now.timeIntervalSince(last) < 60 { return }
         lastMemMetricsAt = now
         let counts = publisher.sessionCounts
-        let fp = MemoryGuard.physFootprint()
+        var fp = MemoryGuard.physFootprint()
         if memBaselineFootprint == 0 {
             memBaselineFootprint = fp
         }
-        let delta = fp > memBaselineFootprint ? fp - memBaselineFootprint : 0
-        let capOn = capture.isActive
-        AppRunLog.shared.append(
-            "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) capture=\(capOn ? "on" : "off") poolBusy=\(capture.poolBusySkips)"
-        )
         // 空闲：必须停采 + 拆池 / 清积压 / 停 VT（防抖漏停时分钟级兜底）
         // 动作前再读 clients，避免快照过期误停刚连上的观众
         // 勿每分钟 malloc_zone_pressure_relief：实测与 idle ~160KB/min 爬升同在，先拿掉验证
@@ -221,8 +219,23 @@ final class BaseRuntime {
             }
             publisher.discardPendingFrames()
             publisher.releaseEncodersIdle()
+            fp = MemoryGuard.physFootprint()
+            if memBaselineAwaitIdleRebase {
+                memBaselineFootprint = fp
+                memBaselineAwaitIdleRebase = false
+                AppRunLog.shared.append("mem · idle-rebase footprint=\(fp)")
+            }
+        } else if memBaselineAwaitLiveRebase {
+            memBaselineFootprint = fp
+            memBaselineAwaitLiveRebase = false
+            AppRunLog.shared.append("mem · live-rebase footprint=\(fp)")
         }
-        // 空闲 8MB / 有观众 48MB：软重启实践中 footprint 常不降 → 一律硬交班换进程
+        let delta = fp > memBaselineFootprint ? fp - memBaselineFootprint : 0
+        let capOn = capture.isActive
+        AppRunLog.shared.append(
+            "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) capture=\(capOn ? "on" : "off") poolBusy=\(capture.poolBusySkips)"
+        )
+        // 空闲 4MB / 有观众 24MB（相对 rebase 后基线）→ 硬交班换进程
         let clientsNow = publisher.sessionCounts.clients
         let creepLimit = clientsNow <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
         if delta >= creepLimit {
@@ -291,6 +304,8 @@ final class BaseRuntime {
         idleCaptureWork?.cancel()
         idleCaptureWork = nil
         if n <= 0 {
+            memBaselineAwaitIdleRebase = true
+            memBaselineAwaitLiveRebase = false
             // 无视频：整段朝向监视都关（含 beginGenerating）
             DispatchQueue.main.async { [weak self] in self?.stopOrientationWatch() }
             let work = DispatchWorkItem { [weak self] in
@@ -307,14 +322,21 @@ final class BaseRuntime {
                 PixelBufferScaler.releasePools()
                 malloc_zone_pressure_relief(nil, 0)
                 self.setStreamingActive(false)
+                // 停采后再定基线，后续空闲慢爬按「场后」计，不背开机残留
+                self.refreshMemBaseline()
+                self.memBaselineAwaitIdleRebase = false
                 if wasActive {
-                    AppRunLog.shared.append("无视频客户端 · 已停采集")
+                    AppRunLog.shared.append(
+                        "无视频客户端 · 已停采集 · idle-rebase=\(self.memBaselineFootprint)"
+                    )
                 }
             }
             idleCaptureWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
             return
         }
+        memBaselineAwaitLiveRebase = true
+        memBaselineAwaitIdleRebase = false
         DispatchQueue.main.async { [weak self] in self?.startOrientationWatch() }
         if !capture.isActive {
             syncCaptureRateFromSettings()
