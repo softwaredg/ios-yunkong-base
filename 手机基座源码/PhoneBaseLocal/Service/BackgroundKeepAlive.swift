@@ -107,7 +107,11 @@ final class BackgroundKeepAlive {
         t.schedule(deadline: .now() + 60, repeating: 60)
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            if let player = self.player, player.isPlaying { return }
+            if let player = self.player {
+                if player.isPlaying { return }
+                // 先续播，勿每次 new AVAudioPlayer(data:) 拷贝 WAV
+                if player.play() { return }
+            }
             self.rebuildPlayer(reason: "watch-not-playing")
         }
         t.resume()
