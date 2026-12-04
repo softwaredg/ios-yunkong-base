@@ -28,6 +28,8 @@ enum InterfaceOrientationWatch {
         if let o = fbsActiveOrientation(), (1 ... 8).contains(o) {
             return o
         }
+        // Helper 无前台 scene；少碰 connectedScenes，避免轮询分配
+        if ProcessRole.isHelper { return fallbackLast }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         if let o = scenes.first(where: { $0.activationState == .foregroundActive })?.interfaceOrientation
             ?? scenes.first?.interfaceOrientation
