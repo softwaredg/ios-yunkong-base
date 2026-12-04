@@ -11,9 +11,10 @@ final class BackgroundKeepAlive {
     private let queue = DispatchQueue(label: "cn.iosmirror.base.keepalive")
 
     func start() {
-        // A/B：AVAudioPlayer 静音环与 idle ~160KB/min footprint 同量级；默认关。
-        // 需保活时：defaults write cn.iosmirror.base local.keepalive.enabled -bool YES
-        let enabled = UserDefaults.standard.object(forKey: "local.keepalive.enabled") as? Bool ?? false
+        // Helper 听 11019 必须保活：关掉后装后回桌面 / 主 UI 退后进程被挂，投屏就「没法自动启动」。
+        // 主 UI 默认仍关（减 idle footprint）；强制：defaults write … local.keepalive.enabled -bool YES/NO
+        let override = UserDefaults.standard.object(forKey: "local.keepalive.enabled") as? Bool
+        let enabled = override ?? ProcessRole.isHelper
         guard enabled else {
             queue.async { [weak self] in self?.stopLocked() }
             return
