@@ -684,9 +684,9 @@ final class BaseRuntime {
         publishCurrentOrientation()
     }
 
-    /// 无视频且无控制时降频到约 5s，减轻空闲主线程与内存爬升
+    /// 无视频时降频到约 5s。PC 常挂控制通道，不能再要求 sessionCount==0，否则永远 0.75s 狂轮 FBS/UIKit。
     private func pollOrientationIfNeeded() {
-        let idle = publisher.sessionCounts.clients <= 0 && controlHub.sessionCount <= 0
+        let idle = publisher.sessionCounts.clients <= 0
         if idle {
             let now = Date()
             if let last = lastIdleOrientationPollAt, now.timeIntervalSince(last) < 5 {
