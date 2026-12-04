@@ -291,8 +291,8 @@ final class BaseRuntime {
         idleCaptureWork?.cancel()
         idleCaptureWork = nil
         if n <= 0 {
-            // 无视频：停朝向轮询（通知仍可留着；轮询+FBS 是常驻爬内存主因之一）
-            DispatchQueue.main.async { [weak self] in self?.stopOrientationPoll() }
+            // 无视频：整段朝向监视都关（含 beginGenerating）
+            DispatchQueue.main.async { [weak self] in self?.stopOrientationWatch() }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isRunning else { return }
                 guard self.publisher.sessionCounts.clients <= 0 else { return }
@@ -315,7 +315,7 @@ final class BaseRuntime {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
             return
         }
-        DispatchQueue.main.async { [weak self] in self?.ensureOrientationPoll() }
+        DispatchQueue.main.async { [weak self] in self?.startOrientationWatch() }
         if !capture.isActive {
             syncCaptureRateFromSettings()
             capture.start()
@@ -611,7 +611,7 @@ final class BaseRuntime {
             if notifyStatus {
                 notify(startupMessage(retired: retired.killed, extra: nil))
             }
-            runOnMainSync { self.startOrientationWatch() }
+            // 朝向：有视频观众再 startOrientationWatch（空闲 beginGenerating 也会爬 footprint）
             return true
         } catch {
             let freed = PortOccupancy.freePort(port)
@@ -634,7 +634,6 @@ final class BaseRuntime {
                 if notifyStatus {
                     notify(startupMessage(retired: retired.killed + freed.killed, extra: "二次清理后启动 ✓"))
                 }
-                runOnMainSync { self.startOrientationWatch() }
                 return true
             } catch {
                 if notifyStatus {
