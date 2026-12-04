@@ -216,12 +216,11 @@ final class BaseRuntime {
                 capture.stop(releasePool: true)
                 setStreamingActive(false)
                 AppRunLog.shared.append("空闲兜底 · 强制停采集")
-            } else {
-                capture.releasePixelBufferPool()
+                PixelBufferScaler.releasePools()
             }
             publisher.discardPendingFrames()
             publisher.releaseEncodersIdle()
-            PixelBufferScaler.releasePools()
+            // 勿每分钟 releasePools：会 new Metal CIContext，空闲反而爬 footprint
         }
         // 空闲 8MB / 有观众 48MB：软重启实践中 footprint 常不降 → 一律硬交班换进程
         let clientsNow = publisher.sessionCounts.clients
@@ -292,6 +291,8 @@ final class BaseRuntime {
         idleCaptureWork?.cancel()
         idleCaptureWork = nil
         if n <= 0 {
+            // 无视频：停朝向轮询（通知仍可留着；轮询+FBS 是常驻爬内存主因之一）
+            DispatchQueue.main.async { [weak self] in self?.stopOrientationPoll() }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isRunning else { return }
                 guard self.publisher.sessionCounts.clients <= 0 else { return }
@@ -314,6 +315,7 @@ final class BaseRuntime {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
             return
         }
+        DispatchQueue.main.async { [weak self] in self?.ensureOrientationPoll() }
         if !capture.isActive {
             syncCaptureRateFromSettings()
             capture.start()
@@ -675,33 +677,38 @@ final class BaseRuntime {
         ) { [weak self] _ in
             self?.publishCurrentOrientation()
         }
-        // 后台时 orientation 通知常丢；轮询物理朝向（跟前台横屏 App，不是本 App 的 scene）
-        let poll = DispatchSource.makeTimerSource(queue: .main)
-        poll.schedule(deadline: .now() + 0.5, repeating: 0.75)
-        poll.setEventHandler { [weak self] in self?.pollOrientationIfNeeded() }
-        poll.resume()
-        orientationPoll = poll
-        publishCurrentOrientation()
-    }
-
-    /// 无视频时降频到约 5s。PC 常挂控制通道，不能再要求 sessionCount==0，否则永远 0.75s 狂轮 FBS/UIKit。
-    private func pollOrientationIfNeeded() {
-        let idle = publisher.sessionCounts.clients <= 0
-        if idle {
-            let now = Date()
-            if let last = lastIdleOrientationPollAt, now.timeIntervalSince(last) < 5 {
-                return
-            }
-            lastIdleOrientationPollAt = now
-        } else {
-            lastIdleOrientationPollAt = nil
+        // 有视频观众才轮询；空闲只靠通知，避免 0.75s/5s FBS 常驻爬 footprint
+        if publisher.sessionCounts.clients > 0 {
+            ensureOrientationPoll()
         }
         publishCurrentOrientation()
     }
 
-    private func stopOrientationWatch() {
+    private func ensureOrientationPoll() {
+        if orientationPoll != nil { return }
+        let poll = DispatchSource.makeTimerSource(queue: .main)
+        // 2s 足够跟手势；0.75s 对 FBS/XPC 过密
+        poll.schedule(deadline: .now() + 0.5, repeating: 2.0)
+        poll.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.publisher.sessionCounts.clients <= 0 {
+                self.stopOrientationPoll()
+                return
+            }
+            self.publishCurrentOrientation()
+        }
+        poll.resume()
+        orientationPoll = poll
+    }
+
+    private func stopOrientationPoll() {
         orientationPoll?.cancel()
         orientationPoll = nil
+        lastIdleOrientationPollAt = nil
+    }
+
+    private func stopOrientationWatch() {
+        stopOrientationPoll()
         if let orientationObserver {
             NotificationCenter.default.removeObserver(orientationObserver)
             self.orientationObserver = nil
