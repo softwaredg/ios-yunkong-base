@@ -11,6 +11,13 @@ final class BackgroundKeepAlive {
     private let queue = DispatchQueue(label: "cn.iosmirror.base.keepalive")
 
     func start() {
+        // A/B：AVAudioPlayer 静音环与 idle ~160KB/min footprint 同量级；默认关。
+        // 需保活时：defaults write cn.iosmirror.base local.keepalive.enabled -bool YES
+        let enabled = UserDefaults.standard.object(forKey: "local.keepalive.enabled") as? Bool ?? false
+        guard enabled else {
+            queue.async { [weak self] in self?.stopLocked() }
+            return
+        }
         queue.async { [weak self] in self?.startLocked(reason: "start") }
     }
 
