@@ -264,6 +264,10 @@ enum TipaSelfUpdate {
             return cmpVer(local, expect) >= 0
         }()
         if upgraded && expectMet {
+            // 装成功后丢掉旧版过夜 mem/杂讯，只留新版本日志
+            AppRunLog.shared.clear(
+                message: "装后已清空旧运行日志 · 当前 \(local)（装前 \(baseline.isEmpty ? "?" : baseline)）"
+            )
             // 不在这里清标记（可能在主线程，且会和 HelperSupervisor 交班抢清）
             AppRunLog.shared.append(
                 "装后续上：版本已到位 local=\(local) expect=\(expect) baseline=\(baseline)，标记交 Supervisor"
