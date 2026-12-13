@@ -8,7 +8,8 @@ enum BaseChrome {
     static let hairline = UIColor(white: 1, alpha: 0.08)
     static let textPrimary = UIColor(white: 0.96, alpha: 1)
     static let textSecondary = UIColor(white: 0.62, alpha: 1)
-    static let textMuted = UIColor(white: 0.42, alpha: 1)
+    /// ~0.58 white on bg ≈ 5.5:1 (was 0.42 ≈ 3.5:1, below WCAG AA).
+    static let textMuted = UIColor(white: 0.58, alpha: 1)
     /// One accent — live / go.
     static let accent = UIColor(red: 0.22, green: 0.78, blue: 0.58, alpha: 1)
     static let accentInk = UIColor(red: 0.04, green: 0.14, blue: 0.10, alpha: 1)
@@ -18,6 +19,12 @@ enum BaseChrome {
     static let actionUpdate = UIColor(red: 0.27, green: 0.48, blue: 0.90, alpha: 1)
     static let actionLog = UIColor(red: 0.40, green: 0.46, blue: 0.58, alpha: 1)
     static let actionTest = UIColor(red: 0.16, green: 0.62, blue: 0.64, alpha: 1)
+
+    /// Dynamic Type–aware system font (body metrics).
+    static func scaledFont(size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+        let base = UIFont.systemFont(ofSize: size, weight: weight)
+        return UIFontMetrics(forTextStyle: .body).scaledFont(for: base)
+    }
 
     static func card() -> UIView {
         let v = UIView()
@@ -33,8 +40,9 @@ enum BaseChrome {
     static func sectionLabel(_ text: String) -> UILabel {
         let l = UILabel()
         l.text = text
-        l.font = .systemFont(ofSize: 13, weight: .semibold)
+        l.font = scaledFont(size: 13, weight: .semibold)
         l.textColor = textMuted
+        l.adjustsFontForContentSizeCategory = true
         return l
     }
 
@@ -71,9 +79,10 @@ enum BaseChrome {
             title: title,
             titleColor: ink,
             background: color,
-            font: .systemFont(ofSize: 17, weight: .semibold),
+            font: scaledFont(size: 17, weight: .semibold),
             insets: UIEdgeInsets(top: 14, left: 18, bottom: 14, right: 18)
         )
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
     }
 
     static func applyBordered(_ button: UIButton, title: String) {
@@ -82,10 +91,11 @@ enum BaseChrome {
             title: title,
             titleColor: textPrimary,
             background: surfaceRaised,
-            font: .systemFont(ofSize: 15, weight: .semibold),
+            font: scaledFont(size: 15, weight: .semibold),
             insets: UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14),
             border: true
         )
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
     }
 
     /// Colored chip for the 2×2 action grid (white label on solid tint).
@@ -95,9 +105,10 @@ enum BaseChrome {
             title: title,
             titleColor: .white,
             background: color,
-            font: .systemFont(ofSize: 15, weight: .semibold),
+            font: scaledFont(size: 15, weight: .semibold),
             insets: UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
         )
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
     }
 
     static func applyPlain(_ button: UIButton, title: String, color: UIColor = textSecondary) {

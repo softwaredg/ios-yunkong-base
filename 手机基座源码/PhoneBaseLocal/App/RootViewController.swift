@@ -47,20 +47,25 @@ final class RootViewController: UIViewController {
         statusDot.layer.cornerRadius = 5
         statusDot.backgroundColor = BaseChrome.textMuted
 
-        statusTitle.font = .systemFont(ofSize: 22, weight: .semibold)
+        statusTitle.font = BaseChrome.scaledFont(size: 22, weight: .semibold)
         statusTitle.textColor = BaseChrome.textPrimary
+        statusTitle.adjustsFontForContentSizeCategory = true
 
-        statusDetail.font = .systemFont(ofSize: 14, weight: .regular)
+        statusDetail.font = BaseChrome.scaledFont(size: 14, weight: .regular)
         statusDetail.textColor = BaseChrome.textSecondary
         statusDetail.numberOfLines = 0
+        statusDetail.adjustsFontForContentSizeCategory = true
 
         connectCaption.text = "电脑添加地址"
-        connectCaption.font = .systemFont(ofSize: 12, weight: .semibold)
+        connectCaption.font = BaseChrome.scaledFont(size: 12, weight: .semibold)
         connectCaption.textColor = BaseChrome.textMuted
+        connectCaption.adjustsFontForContentSizeCategory = true
 
-        connectValue.font = .monospacedSystemFont(ofSize: 20, weight: .medium)
+        let mono = UIFont.monospacedSystemFont(ofSize: 20, weight: .medium)
+        connectValue.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: mono)
         connectValue.textColor = BaseChrome.textPrimary
         connectValue.numberOfLines = 2
+        connectValue.adjustsFontForContentSizeCategory = true
         connectValue.adjustsFontSizeToFitWidth = true
         connectValue.minimumScaleFactor = 0.7
 
@@ -76,10 +81,11 @@ final class RootViewController: UIViewController {
         BaseChrome.applyAction(selfTestButton, title: "本机自检", color: BaseChrome.actionTest)
         selfTestButton.addTarget(self, action: #selector(onSelfTestTap), for: .touchUpInside)
 
-        updateHint.font = .systemFont(ofSize: 12, weight: .regular)
+        updateHint.font = BaseChrome.scaledFont(size: 12, weight: .regular)
         updateHint.textColor = BaseChrome.textMuted
         updateHint.numberOfLines = 0
         updateHint.textAlignment = .center
+        updateHint.adjustsFontForContentSizeCategory = true
         updateHint.text = "当前版本 \(TipaSelfUpdate.localVersion)"
 
         deviceStack.axis = .vertical
@@ -238,7 +244,7 @@ final class RootViewController: UIViewController {
             deviceStack.trailingAnchor.constraint(equalTo: deviceCard.trailingAnchor, constant: -16),
             deviceStack.bottomAnchor.constraint(equalTo: deviceCard.bottomAnchor, constant: -14),
 
-            toggleButton.heightAnchor.constraint(equalToConstant: 48),
+            toggleButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
             updateButton.heightAnchor.constraint(equalTo: toggleButton.heightAnchor),
             runLogButton.heightAnchor.constraint(equalTo: toggleButton.heightAnchor),
             selfTestButton.heightAnchor.constraint(equalTo: toggleButton.heightAnchor),

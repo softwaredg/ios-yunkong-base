@@ -708,8 +708,8 @@ final class BaseRuntime {
     private func ensureOrientationPoll() {
         if orientationPoll != nil { return }
         let poll = DispatchSource.makeTimerSource(queue: .main)
-        // 2s 足够跟手势；0.75s 对 FBS/XPC 过密
-        poll.schedule(deadline: .now() + 0.5, repeating: 2.0)
+        // 投屏中 0.6s 跟手转向；此定时器仅 clients>0 时存活，空闲自动停，不爬 footprint
+        poll.schedule(deadline: .now() + 0.5, repeating: 0.6)
         poll.setEventHandler { [weak self] in
             guard let self else { return }
             if self.publisher.sessionCounts.clients <= 0 {

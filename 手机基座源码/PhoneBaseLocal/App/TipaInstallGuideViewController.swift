@@ -8,7 +8,6 @@ final class TipaInstallGuideViewController: UIViewController {
     private let statusLabel = UILabel()
     private let openButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
-    private var didAutoStart = false
     /// 用户点「稍后」后置位，丢弃在途 arm / 打开回调，避免标记被写回
     private var cancelled = false
     /// 已发起跳进巨魔：保留装后标记（含 open 回调未归的竞态）
@@ -32,23 +31,26 @@ final class TipaInstallGuideViewController: UIViewController {
         view.backgroundColor = BaseChrome.bg
 
         titleLabel.text = "安装基座 \(manifest.version)"
-        titleLabel.font = .systemFont(ofSize: 24, weight: .semibold)
+        titleLabel.font = BaseChrome.scaledFont(size: 24, weight: .semibold)
         titleLabel.textColor = BaseChrome.textPrimary
         titleLabel.textAlignment = .center
+        titleLabel.adjustsFontForContentSizeCategory = true
 
         detailLabel.text = manifest.notes.isEmpty
-            ? "将自动跳转巨魔（TrollStore）安装。\n装完自动开投屏服务并回桌面，不用再打开基座。"
-            : "\(manifest.notes)\n\n将自动跳转巨魔安装。装完自动开服并回桌面。"
-        detailLabel.font = .systemFont(ofSize: 15, weight: .regular)
+            ? "点下方按钮打开巨魔（TrollStore）安装。\n装完会自动开投屏服务并回桌面，不用再打开基座。"
+            : "\(manifest.notes)\n\n点下方按钮打开巨魔安装。装完自动开服并回桌面。"
+        detailLabel.font = BaseChrome.scaledFont(size: 15, weight: .regular)
         detailLabel.textColor = BaseChrome.textSecondary
         detailLabel.textAlignment = .center
         detailLabel.numberOfLines = 0
+        detailLabel.adjustsFontForContentSizeCategory = true
 
-        statusLabel.text = "准备跳转…"
-        statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        statusLabel.text = "准备好后点「打开巨魔安装」。"
+        statusLabel.font = BaseChrome.scaledFont(size: 13, weight: .regular)
         statusLabel.textColor = BaseChrome.textMuted
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
+        statusLabel.adjustsFontForContentSizeCategory = true
 
         BaseChrome.applyFilled(openButton, title: "打开巨魔安装", color: BaseChrome.warn, ink: UIColor(red: 0.18, green: 0.10, blue: 0.02, alpha: 1))
         openButton.addTarget(self, action: #selector(startInstall), for: .touchUpInside)
@@ -82,20 +84,9 @@ final class TipaInstallGuideViewController: UIViewController {
             inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
             inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -24),
 
-            openButton.heightAnchor.constraint(equalToConstant: 50),
-            closeButton.heightAnchor.constraint(equalToConstant: 48),
+            openButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 50),
+            closeButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
         ])
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        if !didAutoStart {
-            didAutoStart = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, !self.cancelled else { return }
-                self.startInstall()
-            }
-        }
     }
 
     @objc private func startInstall() {
