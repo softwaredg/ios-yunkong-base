@@ -41,7 +41,14 @@ jobs:
           echo "bumped to $(tr -d '[:space:]' < 手机基座源码/VERSION)"
 
       - name: Install tools
-        run: brew install xcodegen ldid
+        run: |
+          set -euo pipefail
+          # 打包用系统 codesign 做 adhoc 签名，ldid 实际未被使用。
+          # Intel runner 上装 ldid 会拖入 openssl@3 源码编译，而预置镜像里
+          # openssl@1.1 占着 /usr/local/bin/openssl，brew link 冲突导致整步退出 1。
+          brew unlink openssl@1.1 2>/dev/null || true
+          brew install xcodegen
+          command -v xcodegen && xcodegen --version
 
       - name: Select Xcode
         run: |
