@@ -40,6 +40,7 @@ final class DisplayCapture: NSObject {
     private var nextDueUs: UInt64 = 0
     private var lastAcceptedUs: UInt64 = 0
 
+    var onCaptureSkip: ((Bool) -> Void)?
     var onPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
 
     private typealias RenderDisplayFn = @convention(c) (
@@ -67,13 +68,13 @@ final class DisplayCapture: NSObject {
         forceFrame = true
     }
 
-    func start() {
+    func start(keepTimeline: Bool = false) {
         let run = { [self] in
             self.stop(releasePool: false)
             if self.pool == nil { _ = self.preparePool() }
             self.isActive = true
             self.wantsFrames = true
-            self.frameIndex = 0
+            if !keepTimeline { self.frameIndex = 0 }
             self.nextDueUs = 0
             self.forceFrame = true
             let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -134,6 +135,7 @@ final class DisplayCapture: NSObject {
         if backend == .direct, let renderDisplay {
             if !forceFrame, shouldSkipUnchanged() {
                 unchangedSkips += 1
+                onCaptureSkip?(false)
                 return
             }
             if let buffer = renderServerFrame(renderDisplay) {
@@ -141,6 +143,7 @@ final class DisplayCapture: NSObject {
                 return
             }
             failedFrames += 1
+            onCaptureSkip?(true)
             if let demo = renderDemoFrame() {
                 acceptFrame(demo, nowUs: nowUs, intervalUs: intervalUs)
             }
@@ -151,6 +154,7 @@ final class DisplayCapture: NSObject {
             acceptFrame(demo, nowUs: nowUs, intervalUs: intervalUs)
         } else {
             failedFrames += 1
+            onCaptureSkip?(true)
         }
     }
 

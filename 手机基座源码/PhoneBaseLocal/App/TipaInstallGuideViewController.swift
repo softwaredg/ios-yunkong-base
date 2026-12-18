@@ -1,12 +1,14 @@
 import UIKit
 
-/// 武装 Helper → 样板式 apple-magnifier 直跳巨魔（不弹「打开方式」）。
+/// 下载并验证安装包，提供巨魔安装和文件分享两种入口。
 final class TipaInstallGuideViewController: UIViewController {
     private let manifest: TipaSelfUpdate.Manifest
     private let titleLabel = UILabel()
     private let detailLabel = UILabel()
     private let statusLabel = UILabel()
     private let openButton = UIButton(type: .system)
+    private var verifiedFile: URL?
+    private let shareButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
     /// 用户点「稍后」后置位，丢弃在途 arm / 打开回调，避免标记被写回
     private var cancelled = false
@@ -36,23 +38,22 @@ final class TipaInstallGuideViewController: UIViewController {
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontForContentSizeCategory = true
 
-        detailLabel.text = manifest.notes.isEmpty
-            ? "点下方按钮打开巨魔（TrollStore）安装。\n装完会自动开投屏服务并回桌面，不用再打开基座。"
-            : "\(manifest.notes)\n\n点下方按钮打开巨魔安装。装完自动开服并回桌面。"
+        let guide = "先下载并校验安装包，再到巨魔确认安装。若出现 166，回到这里点「分享已校验安装包」，选择巨魔。"
+        detailLabel.text = manifest.notes.isEmpty ? guide : "\(manifest.notes)\n\n\(guide)"
         detailLabel.font = BaseChrome.scaledFont(size: 15, weight: .regular)
         detailLabel.textColor = BaseChrome.textSecondary
         detailLabel.textAlignment = .center
         detailLabel.numberOfLines = 0
         detailLabel.adjustsFontForContentSizeCategory = true
 
-        statusLabel.text = "准备好后点「打开巨魔安装」。"
+        statusLabel.text = "下载可能使用蜂窝数据。"
         statusLabel.font = BaseChrome.scaledFont(size: 13, weight: .regular)
         statusLabel.textColor = BaseChrome.textMuted
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
         statusLabel.adjustsFontForContentSizeCategory = true
 
-        BaseChrome.applyFilled(openButton, title: "打开巨魔安装", color: BaseChrome.warn, ink: UIColor(red: 0.18, green: 0.10, blue: 0.02, alpha: 1))
+        BaseChrome.applyFilled(openButton, title: "下载并打开巨魔", color: BaseChrome.warn, ink: UIColor(red: 0.18, green: 0.10, blue: 0.02, alpha: 1))
         openButton.addTarget(self, action: #selector(startInstall), for: .touchUpInside)
 
         BaseChrome.applyBordered(closeButton, title: "稍后")
@@ -68,7 +69,10 @@ final class TipaInstallGuideViewController: UIViewController {
         inner.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(inner)
 
-        let stack = UIStackView(arrangedSubviews: [card, openButton, closeButton])
+        shareButton.setTitle("备用方式 · 分享已校验安装包", for: .normal)
+        shareButton.isHidden = true
+        shareButton.addTarget(self, action: #selector(shareFile), for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [card, openButton, shareButton, closeButton])
         stack.axis = .vertical
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -89,18 +93,42 @@ final class TipaInstallGuideViewController: UIViewController {
         ])
     }
 
+    @objc private func shareFile() {
+        guard let verifiedFile else { return }
+        let sheet = UIActivityViewController(activityItems: [verifiedFile], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = shareButton
+        sheet.popoverPresentationController?.sourceRect = shareButton.bounds
+        present(sheet, animated: true)
+    }
+
     @objc private func startInstall() {
         guard !cancelled, !installInFlight else { return }
-        // 已武装过：只重试打开巨魔（「再次打开巨魔」）
-        if trollStoreOpenStarted {
-            openTrollStore(tipaURL: manifest.url, isRetry: true)
-            return
-        }
         installInFlight = true
         openButton.isEnabled = false
-        statusLabel.text = "正在武装 Helper 并跳转巨魔…"
+        VerifiedUpdate.prepare(version: manifest.version, lan: manifest.url, progress: { [weak self] message in
+            self?.statusLabel.text = message
+        }) { [weak self] result in
+            guard let self, !self.cancelled else { return }
+            switch result {
+            case .failure(let error):
+                self.statusLabel.text = error.localizedDescription
+                self.installInFlight = false
+                self.openButton.isEnabled = true
+            case .success(let package):
+                self.verifiedFile = package.file
+                self.shareButton.isHidden = false
+                if self.trollStoreOpenStarted {
+                    self.openTrollStore(tipaURL: package.url, isRetry: true)
+                } else {
+                    self.startVerified(package.url)
+                }
+            }
+        }
+    }
+
+    private func startVerified(_ tipaURL: String) {
+        statusLabel.text = "安装包已校验，正在准备安装…"
         let version = manifest.version
-        let tipaURL = manifest.url
         // arm / spawn 可能干等数秒，必须离开主线程
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -172,6 +200,7 @@ final class TipaInstallGuideViewController: UIViewController {
             // 已发起跳转：只关引导页，保留标记给装后开服
             return
         }
+        guard serveIntentBeforeArm != nil else { return }
         // 还没进巨魔就放弃：清标记并还原开服意图
         abortArmBeforeOpen()
     }
@@ -189,7 +218,7 @@ final class TipaInstallGuideViewController: UIViewController {
         DispatchQueue.global(qos: .userInitiated).async {
             guard ServeIntent.shouldServe, !HelperLauncher.tipaHealthy(expectVersion: "") else { return }
             AppRunLog.shared.append("安装中断后听口丢失，重新开服")
-            _ = ServiceGateway.shared.start()
+            _ = ServiceGateway.shared.start(automatic: true)
         }
     }
 }

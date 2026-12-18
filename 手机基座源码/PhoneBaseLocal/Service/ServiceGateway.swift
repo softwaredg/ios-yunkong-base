@@ -13,7 +13,27 @@ final class ServiceGateway {
     private var userStopped = false
     private var epoch: UInt64 = 0
     private let lock = NSLock()
-    private var handoffWork: DispatchWorkItem?
+    private let operations = DispatchQueue(label: "phonebase.service.operations", qos: .userInitiated)
+    private var stopping = false
+
+    enum State: String {
+        case helper = "运行中 · Helper"
+        case local = "运行中 · 主程序"
+        case starting = "启动中"
+        case stopping = "停止中"
+        case stopped = "已停止"
+        case unavailable = "服务无响应"
+    }
+
+    var state: State {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopping { return .stopping }
+        if userStopped { return .stopped }
+        if cachedRunning { return usingInProcess ? .local : .helper }
+        if startInFlight { return .starting }
+        return ServeIntent.shouldServe ? .unavailable : .stopped
+    }
     /// 防止连点/冷启动重叠 start 把 epoch 顶掉后无人兜底
     private var startInFlight = false
 
@@ -43,9 +63,17 @@ final class ServiceGateway {
                 DispatchQueue.main.async { completion?() }
                 return
             }
+            self.lock.lock()
+            let probeEpoch = self.epoch
+            self.lock.unlock()
             let helperOk = Self.helperServing()
             let localOk = BaseRuntime.shared.isRunning
             self.lock.lock()
+            guard probeEpoch == self.epoch, !self.startInFlight else {
+                self.lock.unlock()
+                DispatchQueue.main.async { completion?() }
+                return
+            }
             if self.userStopped {
                 self.cachedRunning = false
             } else {
@@ -80,45 +108,37 @@ final class ServiceGateway {
                 return
             }
         }
-        _ = start()
+        _ = start(automatic: true, initial: true)
     }
 
     @discardableResult
-    func start() -> Bool {
+    func start(automatic: Bool = false, initial: Bool = false) -> Bool {
         lock.lock()
-        userStopped = false
-        if startInFlight {
-            lock.unlock()
-            ServeIntent.set(true)
-            DispatchQueue.main.async { [weak self] in
-                self?.onStatus?("正在拉起 Helper 服务…")
-            }
-            return true
+        defer { lock.unlock() }
+        guard !stopping else { return false }
+        if automatic {
+            guard !userStopped, ServeIntent.shouldServe || (initial && !ServeIntent.userStoppedBefore) else { return false }
+            // 已在本进程投屏时，不因一次探活超时拆掉现有连接。
+            if BaseRuntime.shared.isRunning { return true }
         }
+        if startInFlight { return true }
+        userStopped = false
+        ServeIntent.set(true)
         startInFlight = true
         epoch &+= 1
         let myEpoch = epoch
-        lock.unlock()
-        ServeIntent.set(true)
         DispatchQueue.main.async { [weak self] in
             self?.onStatus?("正在启动服务…")
         }
-        let finish: () -> Void = { [weak self] in
+        operations.async { [weak self] in
             guard let self else { return }
+            _ = self.startBlocking(epoch: myEpoch)
             self.lock.lock()
             self.startInFlight = false
             self.lock.unlock()
+            self.refreshStatus()
         }
-        if Thread.isMainThread {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                _ = self?.startBlocking(epoch: myEpoch)
-                finish()
-            }
-            return true
-        }
-        let ok = startBlocking(epoch: myEpoch)
-        finish()
-        return ok
+        return true
     }
 
     @discardableResult
@@ -237,82 +257,13 @@ final class ServiceGateway {
         return userStopped || epoch != myEpoch
     }
 
-    private func scheduleHandoffToHelper(delaySec: TimeInterval, reason: String) {
-        handoffWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.tryHandoffToHelper(reason: reason)
-        }
-        handoffWork = work
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delaySec, execute: work)
-    }
-
-    /// 主进程兜底听口时，尽量把 11019 交回 Helper（进后台必走，避免主 UI 被杀带走服务）。
-    func tryHandoffToHelper(reason: String) {
-        lock.lock()
-        let stopped = userStopped
-        let inProc = usingInProcess && cachedRunning
-        lock.unlock()
-        guard !stopped, inProc, ServeIntent.shouldServe else { return }
-        if Self.helperServing() {
-            lock.lock()
-            usingInProcess = false
-            cachedRunning = true
-            lock.unlock()
-            return
-        }
-
-        AppRunLog.shared.append("交回 Helper · \(reason)")
-        if BaseRuntime.shared.isRunning {
-            BaseRuntime.shared.stop()
-            usleep(200_000)
-        }
-
-        let ok = HelperLauncher.ensureRunning()
-        var healthy = Self.helperServing()
-        if !healthy, HelperLauncher.isHelperAlive() {
-            let deadline = Date().addingTimeInterval(8)
-            while !healthy && Date() < deadline {
-                usleep(300_000)
-                healthy = Self.helperServing()
-            }
-        }
-
-        if healthy {
-            lock.lock()
-            if !userStopped {
-                cachedRunning = true
-                usingInProcess = false
-            }
-            lock.unlock()
-            AppRunLog.shared.append("交回 Helper 成功 · \(reason)")
-            DispatchQueue.main.async { [weak self] in
-                self?.onStatus?("服务已交回 Helper · 本机:\(self?.port ?? 11019)")
-            }
-            return
-        }
-
-        AppRunLog.shared.append(
-            "交回 Helper 失败 · \(reason) spawn=\(ok ? "ok" : "fail") → 恢复主进程听口"
-        )
-        HelperLauncher.terminateHelper()
-        usleep(100_000)
-        let restored = BaseRuntime.shared.start(notifyStatus: true)
-        lock.lock()
-        if !userStopped {
-            cachedRunning = restored
-            usingInProcess = restored
-        }
-        lock.unlock()
-        // 交回失败就留在主进程听口，不再自动重试（否则会卡在「正在拉起 Helper」）
-    }
-
     func stop() {
+        lock.lock()
+        guard !stopping else { lock.unlock(); return }
+        stopping = true
         AppRunLog.shared.append("用户停止服务")
-        handoffWork?.cancel()
-        handoffWork = nil
         ServeIntent.set(false)
         let stopEpoch: UInt64
-        lock.lock()
         userStopped = true
         epoch &+= 1
         stopEpoch = epoch
@@ -336,14 +287,11 @@ final class ServiceGateway {
             DispatchQueue.main.async {
                 self.lock.lock()
                 let still = self.userStopped && self.epoch == stopEpoch
+                if still { self.stopping = false }
                 self.lock.unlock()
                 if still { self.onStatus?("服务已停止") }
             }
         }
-        if Thread.isMainThread {
-            DispatchQueue.global(qos: .userInitiated).async(execute: work)
-        } else {
-            work()
-        }
+        operations.async(execute: work)
     }
 }

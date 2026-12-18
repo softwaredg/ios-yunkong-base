@@ -170,6 +170,7 @@ final class MemoryGuard {
             return
         }
         let cur = Self.physFootprint()
+        guard cur > 0 else { return }
         let now = Date().timeIntervalSince1970
 
         // 回滞以下：清 trim
@@ -227,8 +228,7 @@ final class MemoryGuard {
             if trimArmedSince == nil { trimArmedSince = now }
             guard let since = trimArmedSince, now - since >= trimGraceSec else { return }
             trimArmedSince = nil
-            trimmedForPressure = true
-            persist()
+            // 先回收并复测。只有实际降质后才持久化标记。
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.onTrim?(cur)
             }

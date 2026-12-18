@@ -14,6 +14,8 @@ final class H264Encoder {
     private var forceNextKeyFrame = false
     private var recreateNeeded = false
     /// 60fps 时 async 堆积会追帧发糊；只编最新一帧
+    private let inputLock = NSLock()
+    private var accepting = false
     private var pendingBuffer: CVPixelBuffer?
     private var pendingPts = CMTime.invalid
     private var drainScheduled = false
@@ -97,10 +99,19 @@ final class H264Encoder {
     }
 
     func start() throws {
-        queue.sync { self.openSessionLocked() }
+        queue.sync {
+            self.openSessionLocked()
+            self.inputLock.lock()
+            self.accepting = true
+            self.inputLock.unlock()
+        }
     }
 
     func stop() {
+        inputLock.lock()
+        accepting = false
+        pendingBuffer = nil
+        inputLock.unlock()
         queue.sync { self.closeSessionLocked() }
     }
 
@@ -112,27 +123,36 @@ final class H264Encoder {
     }
 
     func encode(buffer: CVPixelBuffer, presentationTime: CMTime) {
-        queue.async {
-            self.pendingBuffer = buffer
-            self.pendingPts = presentationTime
-            guard !self.drainScheduled else { return }
-            self.drainScheduled = true
-            while true {
-                while let buf = self.pendingBuffer {
-                    self.pendingBuffer = nil
-                    let pts = self.pendingPts
-                    self.encodeOneLocked(buffer: buf, presentationTime: pts)
-                }
-                // 编完瞬间又塞进来的尾帧：再捞一次，避免 drainScheduled 早退丢调度
-                if self.pendingBuffer == nil {
-                    self.drainScheduled = false
-                    if self.pendingBuffer != nil {
-                        self.drainScheduled = true
-                        continue
-                    }
-                    break
-                }
-            }
+        // 先覆盖待编帧，再调度。排队的闭包不能持有每一帧。
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        guard accepting else { return }
+        pendingBuffer = buffer
+        pendingPts = presentationTime
+        if drainScheduled { return }
+        drainScheduled = true
+        queue.async { [weak self] in self?.drainLatest() }
+    }
+
+    private func drainLatest() {
+        inputLock.lock()
+        let frame = pendingBuffer
+        let pts = pendingPts
+        pendingBuffer = nil
+        drainScheduled = false
+        inputLock.unlock()
+        if let frame { encodeOneLocked(buffer: frame, presentationTime: pts) }
+    }
+
+    // 在本路编码队列上执行，避免阻塞其他视频流。停用后不再开会话。
+    func recoverIfNeeded(_ check: @escaping () -> Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inputLock.lock()
+            let active = self.accepting
+            self.inputLock.unlock()
+            guard active, check() else { return }
+            self.openSessionLocked()
         }
     }
 
@@ -252,9 +272,6 @@ final class H264Encoder {
             VTCompressionSessionInvalidate(session)
         }
         session = nil
-        pendingBuffer = nil
-        pendingPts = .invalid
-        drainScheduled = false
         ready = false
     }
 

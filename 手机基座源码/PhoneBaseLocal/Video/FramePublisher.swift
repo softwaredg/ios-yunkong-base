@@ -10,6 +10,14 @@ final class FramePublisher {
     private let encodeQueue = DispatchQueue(label: "cn.local.phonebase.publish.encode", qos: .userInteractive)
     private var clients: [Client] = []
     private var lanes: [String: Lane] = [:]
+    // 使用单调时钟。所有诊断时间戳由 lock 保护。
+    private var capturedCount = 0
+    private var encodedCount = 0
+    private var writtenCount = 0
+    private var audienceEpoch = 0
+    private var lastInput: TimeInterval = 0
+    private var lastStatic: TimeInterval = 0
+    private var lastCaptureFailure: TimeInterval = 0
     private var frameSerial: Int64 = 0
     private var pendingEncode: (CVPixelBuffer, CMTime)?
     private var encodeScheduled = false
@@ -66,6 +74,8 @@ final class FramePublisher {
         /// 对齐 discardUnsentVideo：尚未开写的出站视频帧可整帧丢弃/替换
         var pendingVideo: Data?
         var pendingIsKeyframe = false
+        let attachedAt = ProcessInfo.processInfo.systemUptime
+        var lastWrite: TimeInterval = 0
         var healthySinceMs: UInt64 = 0
         init(session: WebSocketSession, profile: VideoStreamProfile) {
             self.session = session
@@ -80,6 +90,9 @@ final class FramePublisher {
         let encoder: H264Encoder
         var lastConfig: Data?
         var lastEmitSerial: Int64 = 0
+        var lastRecovery: TimeInterval = -.infinity
+        var lastSubmit: TimeInterval = 0
+        var lastEncoded: TimeInterval = 0
         /// 积分限帧：采集落在 (fps, 2·fps) 时，若用「距上次≥1/fps」会欠采样到 ~采集/2（37Hz→~20）
         var emitCredit: Double = 0
         var lastCreditAt: CFAbsoluteTime = 0
@@ -132,6 +145,12 @@ final class FramePublisher {
         let p = profile ?? VideoSettingsStore.shared.defaults
         lock.lock()
         let client = Client(session: session, profile: p)
+        if clients.isEmpty {
+            audienceEpoch &+= 1
+            lastInput = 0
+            lastCaptureFailure = 0
+            lastStatic = 0
+        }
         clients.append(client)
         let lane = ensureLaneLocked(p)
         refreshSessionSnapLocked()
@@ -198,6 +217,8 @@ final class FramePublisher {
     func encode(buffer: CVPixelBuffer, presentationTime: CMTime) {
         // 采集在主线程；缩放+双路编码挪到 encodeQueue，latest-wins，避免墙流拖死大窗/主线程
         lock.lock()
+        capturedCount &+= 1
+        lastInput = ProcessInfo.processInfo.systemUptime
         pendingEncode = (buffer, presentationTime)
         let needSchedule = !encodeScheduled
         if needSchedule { encodeScheduled = true }
@@ -268,6 +289,9 @@ final class FramePublisher {
                 } else {
                     continue
                 }
+                lock.lock()
+                lane.lastSubmit = ProcessInfo.processInfo.systemUptime
+                lock.unlock()
                 lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
             }
         }
@@ -340,6 +364,11 @@ final class FramePublisher {
     /// 无观众：只拆车道/停 VT，禁止 ensureLane（recycleEncoder 空闲会新建默认车道）。
     func releaseEncodersIdle() {
         lock.lock()
+        // 取快照后可能已有新观众，必须在锁内复查。
+        guard clients.isEmpty else {
+            lock.unlock()
+            return
+        }
         let old = Array(lanes.values)
         lanes.removeAll()
         pendingEncode = nil
@@ -359,6 +388,85 @@ final class FramePublisher {
             c.pendingIsKeyframe = false
         }
         lock.unlock()
+    }
+
+    /// 保留关键帧和正在写入的数据。丢弃旧差分帧后等待新的关键帧。
+    func discardBacklogForPressure() {
+        lock.lock()
+        pendingEncode = nil
+        var dropped = false
+        for client in clients where client.pendingVideo != nil && !client.pendingIsKeyframe {
+            client.pendingVideo = nil
+            client.congested = true
+            dropped = true
+        }
+        lock.unlock()
+        if dropped { requestKeyframe() }
+    }
+
+    func noteCaptureSkip(failed: Bool) {
+        guard lock.`try`() else { return }
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if failed { lastCaptureFailure = now } else { lastStatic = now }
+    }
+
+    /// 仅当同一批观众仍在且该路持续有输入、无输出时，才重建该路。
+    func recoverOutput(key: String, epoch: Int, onAttempt: @escaping () -> Void) {
+        guard lock.`try`() else { return }
+        defer { lock.unlock() }
+        guard let lane = lanes[key], audienceEpoch == epoch else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lane.lastRecovery >= 60 else { return }
+        lane.lastRecovery = now
+        lane.encoder.recoverIfNeeded { [weak self, weak lane] in
+            guard let self, let lane, self.lock.`try`() else { return false }
+            defer { self.lock.unlock() }
+            let t = ProcessInfo.processInfo.systemUptime
+            guard self.audienceEpoch == epoch, self.lanes[key] === lane,
+                  self.clients.contains(where: { $0.profile.key == key }),
+                  !(lane.profile.isWall && self.clients.contains(where: { !$0.profile.isWall })),
+                  t - lane.lastSubmit < 5, t - lane.lastEncoded >= 5 else { return false }
+            lane.lastConfig = nil
+            onAttempt()
+            return true
+        }
+    }
+
+    // sendBinary 成功只代表本机套接字写完，无法证明电脑已解码。
+    var videoHealth: [String: Any] {
+        guard lock.`try`() else { return ["state": "busy"] }
+        defer { lock.unlock() }
+        guard !clients.isEmpty else { return ["state": "idle", "clients": 0] }
+        let now = ProcessInfo.processInfo.systemUptime
+        let focus = clients.contains { !$0.profile.isWall }
+        var streams: [[String: Any]] = []
+        var states = Set<String>()
+        for client in clients {
+            let lane = lanes[client.profile.key]
+            func age(_ t: TimeInterval) -> Int {
+                t < client.attachedAt ? -1 : Int(max(0, now - t) * 1000)
+            }
+            func recent(_ t: TimeInterval) -> Bool { t >= client.attachedAt && now - t < 5 }
+            let state: String
+            if focus && client.profile.isWall { state = "parked" }
+            else if now - client.attachedAt < 5 && client.lastWrite == 0 { state = "starting" }
+            else if recent(lastCaptureFailure) && lastCaptureFailure >= lastInput - 0.1 { state = "capture-errors" }
+            else if !recent(lastInput) { state = recent(lastStatic) ? "unchanged" : "capture-stalled" }
+            else if !recent(lane?.lastSubmit ?? 0) { state = "encoder-input-stalled" }
+            else if !recent(lane?.lastEncoded ?? 0) { state = "encoder-output-stalled" }
+            else if !recent(client.lastWrite) { state = "send-stalled" }
+            else if client.congested { state = "backpressure" }
+            else { state = "flowing" }
+            states.insert(state)
+            streams.append([
+                "lane": client.profile.key, "state": state, "congested": client.congested,
+                "captureAgeMs": age(lastInput), "submitAgeMs": age(lane?.lastSubmit ?? 0),
+                "encodedAgeMs": age(lane?.lastEncoded ?? 0), "writeAgeMs": age(client.lastWrite)
+            ])
+        }
+        return ["state": states.sorted().joined(separator: ","), "clients": clients.count, "streams": streams,
+                "epoch": audienceEpoch, "captured": capturedCount, "encoded": encodedCount, "written": writtenCount]
     }
 
     func applyDefaultsFromSettings() {
@@ -424,6 +532,8 @@ final class FramePublisher {
             client.pendingIsKeyframe = false
         }
         if client.session.sendBinary(packet) {
+            writtenCount &+= 1
+            client.lastWrite = ProcessInfo.processInfo.systemUptime
             client.congested = false
             if client.healthySinceMs == 0 {
                 client.healthySinceMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
@@ -488,11 +598,15 @@ final class FramePublisher {
         lock.lock()
         let targets = clients.filter { $0.profile.key == laneKey }
         let lane = lanes[laneKey]
+        encodedCount &+= 1
+        lane?.lastEncoded = ProcessInfo.processInfo.systemUptime
         let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
         for c in targets {
             // 先尝试刷出挂起帧（discardUnsent 后只留最新）
             if let pending = c.pendingVideo {
                 if c.session.sendBinary(pending) {
+                    writtenCount &+= 1
+                    c.lastWrite = ProcessInfo.processInfo.systemUptime
                     c.pendingVideo = nil
                     c.pendingIsKeyframe = false
                     c.congested = false

@@ -7,6 +7,7 @@ final class RootViewController: UIViewController {
 
     private let heroCard = BaseChrome.card()
     private let statusDot = UIView()
+    private var lastServiceState: ServiceGateway.State?
     private let statusTitle = UILabel()
     private let statusDetail = UILabel()
     private let connectCaption = UILabel()
@@ -18,6 +19,12 @@ final class RootViewController: UIViewController {
     private let selfTestButton = UIButton(type: .system)
 
     private let updateHint = UILabel()
+    private let detailsButton = UIButton(type: .system)
+    private let runtimeLabel = UILabel()
+    private var detailsTask: URLSessionDataTask?
+    private var detailGeneration = 0
+    private var lastDeviceRefresh: TimeInterval = 0
+    private var lastDeviceRunning: Bool?
     private let deviceCard = BaseChrome.card()
     private let deviceStack = UIStackView()
     private var pendingManifest: TipaSelfUpdate.Manifest?
@@ -127,6 +134,7 @@ final class RootViewController: UIViewController {
         statusPoll = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             self?.gateway.refreshStatus { [weak self] in
                 self?.refreshHero()
+                self?.refreshIP()
                 self?.refreshDeviceInfo(light: true)
             }
         }
@@ -135,6 +143,7 @@ final class RootViewController: UIViewController {
     @objc private func onAppBackground() {
         statusPoll?.invalidate()
         statusPoll = nil
+        cancelDetails()
     }
 
     @objc private func onSelfTestTap() {
@@ -195,12 +204,21 @@ final class RootViewController: UIViewController {
         actions.spacing = 10
         actions.distribution = .fillEqually
 
+        detailsButton.setTitle("展开运行详情 ▾", for: .normal)
+        detailsButton.addTarget(self, action: #selector(toggleRuntimeDetails), for: .touchUpInside)
+        runtimeLabel.numberOfLines = 0
+        runtimeLabel.font = .preferredFont(forTextStyle: .subheadline)
+        runtimeLabel.adjustsFontForContentSizeCategory = true
+        runtimeLabel.textColor = BaseChrome.textPrimary
+        runtimeLabel.isHidden = true
         let deviceTitle = BaseChrome.sectionLabel("设备")
         deviceCard.addSubview(deviceStack)
 
         let root = UIStackView(arrangedSubviews: [
             heroCard,
             actions,
+            detailsButton,
+            runtimeLabel,
             deviceTitle,
             deviceCard,
         ])
@@ -256,6 +274,7 @@ final class RootViewController: UIViewController {
             DispatchQueue.main.async {
                 self?.statusDetail.text = text
                 self?.refreshHero()
+                self?.refreshIP()
                 self?.refreshDeviceInfo(light: true)
             }
         }
@@ -283,22 +302,109 @@ final class RootViewController: UIViewController {
     }
 
     private func refreshHero() {
-        let running = gateway.isRunning
-        statusDot.backgroundColor = running ? BaseChrome.accent : BaseChrome.textMuted
-        statusTitle.text = running ? "运行中" : "已停止"
+        let state = gateway.state
+        let canStop = state != .stopped && state != .stopping
+        statusDot.backgroundColor = (state == .local || state == .helper) ? BaseChrome.accent : BaseChrome.textMuted
+        statusTitle.text = state.rawValue
+        statusTitle.numberOfLines = 0
+        toggleButton.isEnabled = state != .stopping
         BaseChrome.applyFilled(
             toggleButton,
-            title: running ? "停止服务" : "启动服务",
-            color: running ? BaseChrome.danger : BaseChrome.accent,
-            ink: running ? .white : BaseChrome.accentInk
+            title: canStop ? "停止服务" : "启动服务",
+            color: canStop ? BaseChrome.danger : BaseChrome.accent,
+            ink: canStop ? .white : BaseChrome.accentInk
         )
-        if statusDetail.text?.isEmpty != false {
-            statusDetail.text = running ? "电脑可连接本机投屏" : "点「启动服务」后电脑可连接"
+        if lastServiceState != state {
+            lastServiceState = state
+            AppRunLog.shared.append("服务状态：\(state.rawValue) · 端口 \(gateway.port) · UI PID \(ProcessInfo.processInfo.processIdentifier)")
+        }
+        switch state {
+        case .local: statusDetail.text = "主程序正在提供投屏。划掉应用会断开连接。"
+        case .helper: statusDetail.text = "Helper 正在提供投屏服务"
+        case .starting: statusDetail.text = "正在检查投屏服务…"
+        case .stopping: statusDetail.text = "正在停止服务…"
+        case .stopped: statusDetail.text = "点「启动服务」后电脑可连接"
+        case .unavailable: statusDetail.text = "本机服务暂时无响应，可停止后重新启动"
         }
     }
 
+    @objc private func toggleRuntimeDetails() {
+        runtimeLabel.isHidden.toggle()
+        detailsButton.setTitle(runtimeLabel.isHidden ? "展开运行详情 ▾" : "收起运行详情 ▴", for: .normal)
+        if runtimeLabel.isHidden { cancelDetails() }
+        else {
+            runtimeLabel.text = "正在读取服务状态…"
+            refreshDetails()
+        }
+    }
+
+    private func cancelDetails() {
+        detailGeneration &+= 1
+        detailsTask?.cancel()
+        detailsTask = nil
+    }
+
+    private func refreshDetails() {
+        guard !runtimeLabel.isHidden, UIApplication.shared.applicationState == .active else { return }
+        guard gateway.isRunning else {
+            cancelDetails()
+            runtimeLabel.text = gateway.state.rawValue
+            return
+        }
+        guard detailsTask == nil, let url = URL(string: "http://127.0.0.1:\(gateway.port)/api/info") else { return }
+        let token = detailGeneration
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        detailsTask = URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self, token == self.detailGeneration else { return }
+                self.detailsTask = nil
+                guard self.gateway.isRunning else { self.runtimeLabel.text = self.gateway.state.rawValue; return }
+                guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let stats = obj["runtimeStats"] as? [String: Any],
+                      let health = obj["videoHealth"] as? [String: Any] else {
+                    self.runtimeLabel.text = "暂无统计，请检查服务版本或稍后重试"
+                    return
+                }
+                let seconds = stats["uptime"] as? Int ?? 0
+                let fps = stats["fps"] as? [Int] ?? []
+                let rates = fps.map { String($0) }.joined(separator: " / ")
+                let growth = (stats["mibPerHour"] as? NSNumber).map { String(format: "%+.2f MiB/小时", $0.doubleValue) } ?? "采样不足 5 分钟"
+                func mib(_ key: String) -> String {
+                    String(format: "%.1f", ((stats[key] as? NSNumber)?.doubleValue ?? 0) / 1048576)
+                }
+                let memory = obj["memoryGuard"] as? [String: Any]
+                let events = stats["events"] as? [String] ?? []
+                let clients = (health["clients"] as? Int).map { String($0) } ?? "采样中"
+                let names = ["flowing":"正常", "idle":"空闲", "starting":"启动中", "parked":"小窗暂停",
+                             "backpressure":"发送拥塞", "unchanged":"静止画面", "busy":"采样中",
+                             "capture-errors":"采集出错", "capture-stalled":"采集停滞",
+                             "encoder-input-stalled":"编码输入停滞", "encoder-output-stalled":"编码无输出",
+                             "send-stalled":"发送停滞"]
+                func localized(_ value: String) -> String {
+                    names.reduce(value) { $0.replacingOccurrences(of: $1.key, with: $1.value) }
+                }
+                let lines = [
+                    String(format: "服务运行  %02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60),
+                    "视频连接  \(clients)   ·   \(localized(health["state"] as? String ?? "busy"))",
+                    "内存  \(mib("bytes")) MiB   ·   采样峰值  \(mib("peak")) MiB",
+                    "启动以来平均变化  \(growth)",
+                    "采集 / 编码 / 发送合计（帧/秒）  \(rates)",
+                    "本次重建尝试  采集 \(stats["captureAttempts"] as? Int ?? 0)   编码 \(stats["encoderAttempts"] as? Int ?? 0)",
+                    "累计重启记录（含手动）  \(memory?["restartCount"] as? Int ?? 0)",
+                    "最近事件  ·  本次运行" + (events.isEmpty ? " 暂无" : "")
+                ]
+                self.runtimeLabel.text = (lines + events.map(localized)).joined(separator: "\n")
+            }
+        }
+        detailsTask?.resume()
+    }
+
     private func refreshDeviceInfo(light: Bool = false) {
-        _ = light
+        refreshDetails()
+        let now = ProcessInfo.processInfo.systemUptime
+        if light, lastDeviceRunning == gateway.isRunning, now - lastDeviceRefresh < 15 { return }
+        lastDeviceRunning = gateway.isRunning
+        lastDeviceRefresh = now
         let rows = DeviceStatusInfo.rows(runtimeRunning: gateway.isRunning)
         deviceStack.arrangedSubviews.forEach {
             deviceStack.removeArrangedSubview($0)
@@ -397,7 +503,7 @@ final class RootViewController: UIViewController {
     }
 
     @objc private func toggle() {
-        if gateway.isRunning {
+        if gateway.state != .stopped {
             gateway.stop()
             refreshIP()
             refreshDeviceInfo()
@@ -425,6 +531,13 @@ final class RootViewController: UIViewController {
         }
     }
 
+    private func showTestResult(_ message: String) {
+        guard presentedViewController == nil else { return }
+        let alert = UIAlertController(title: "连接自检", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
+
     private func runSelfTest(silent: Bool) {
         selfTestButton.isEnabled = false
         let port = gateway.port
@@ -445,9 +558,9 @@ final class RootViewController: UIViewController {
                     "自检\n127.0.0.1 → \(local)\nLAN → \(lanResult)\(warn)"
                 AppRunLog.shared.append(summary)
                 if !silent {
-                    self?.statusDetail.text = warn.isEmpty
+                    self?.showTestResult(warn.isEmpty
                         ? "自检完成，详情见运行日志"
-                        : "自检发现问题，详情见运行日志"
+                        : "自检发现问题，详情见运行日志")
                 }
                 self?.selfTestButton.isEnabled = true
                 self?.gateway.refreshStatus {

@@ -130,10 +130,14 @@ final class IOHIDTouchInjector: TouchInjector {
             }
             return
         }
+        // down/up：丢掉 pending move，立刻落点。原先 drain 整队会把单击拖到 1s+。
+        // up 已带终点坐标；down 是新手势，旧 move 不应挡着。
+        moveLock.lock()
+        moveQueue.removeAll(keepingCapacity: true)
+        moveDrainScheduled = false
+        moveLock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            // down/up 前先吐出队列，避免轨迹丢尾
-            self.drainMoveQueue()
             self.pointerLocked(action: action, x: nx, y: ny)
         }
     }
@@ -179,6 +183,56 @@ final class IOHIDTouchInjector: TouchInjector {
             usleep(200_000)
             self.menuPulseFast()
         }
+    }
+
+    func pressPower() {
+        guard isAvailable else { return }
+        moveLock.lock()
+        moveQueue.removeAll(keepingCapacity: true)
+        moveDrainScheduled = false
+        moveLock.unlock()
+        keyQueue.async { [weak self] in
+            guard let self else { return }
+            NSLog("[IOHID] power (consumer 0x30)")
+            self.consumerPulse(usage: 0x30)
+        }
+    }
+
+    func pressVolumeUp() {
+        guard isAvailable else { return }
+        keyQueue.async { [weak self] in
+            guard let self else { return }
+            NSLog("[IOHID] volumeUp (consumer 0xE9)")
+            self.consumerPulse(usage: 0xE9)
+        }
+    }
+
+    func pressVolumeDown() {
+        guard isAvailable else { return }
+        keyQueue.async { [weak self] in
+            guard let self else { return }
+            NSLog("[IOHID] volumeDown (consumer 0xEA)")
+            self.consumerPulse(usage: 0xEA)
+        }
+    }
+
+    /// Consumer Control 短脉冲（电源 0x30 / 音量+ 0xE9 / 音量− 0xEA）
+    private func consumerPulse(usage: UInt32) {
+        if touching {
+            let sem = DispatchSemaphore(value: 0)
+            queue.async { [weak self] in
+                guard let self else { sem.signal(); return }
+                if self.touching {
+                    self.postHand(phase: .lifted, x: self.lastX, y: self.lastY)
+                    self.touching = false
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 0.03)
+        }
+        postKeyboard(usagePage: 0x0C, usage: usage, down: true)
+        usleep(12_000)
+        postKeyboard(usagePage: 0x0C, usage: usage, down: false)
     }
 
     /// 在 keyQueue 上执行：先快速抬指，再短脉冲 Menu（约 12ms）

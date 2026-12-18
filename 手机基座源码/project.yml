@@ -14,6 +14,11 @@ settings:
     ENABLE_BITCODE: NO
     CLANG_ENABLE_MODULES: YES
 
+packages:
+  Tiercel:
+    url: https://github.com/Danie1s/Tiercel.git
+    exactVersion: "3.3.0"
+
 targets:
   PhoneBaseHelper:
     type: application
@@ -63,6 +68,7 @@ targets:
           - "@executable_path/Frameworks"
         CODE_SIGN_ENTITLEMENTS: signing/App.entitlements
     dependencies:
+      - package: Tiercel
       - sdk: IOSurface.framework
       - sdk: VideoToolbox.framework
       - sdk: QuartzCore.framework
@@ -115,6 +121,7 @@ targets:
           - "@executable_path/Frameworks"
         CODE_SIGN_ENTITLEMENTS: signing/App.entitlements
     dependencies:
+      - package: Tiercel
       - target: PhoneBaseHelper
         embed: false
         link: false

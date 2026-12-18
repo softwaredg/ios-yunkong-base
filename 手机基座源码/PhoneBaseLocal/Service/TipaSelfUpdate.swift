@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-/// 手机端自检 tipa 更新：拉清单 → 样板式 apple-magnifier:// 直跳巨魔（workspace + UIApplication）。
+/// 官方清单决定更新版本，电脑仅提供同版本的下载地址。
 enum TipaSelfUpdate {
     static let manifestURL = URL(string: "https://touping.facaishu.vip/api/tipa/update")!
 
@@ -9,6 +9,7 @@ enum TipaSelfUpdate {
         let version: String
         let url: String
         let notes: String
+        var sha256: String = ""
     }
 
     enum CheckResult {
@@ -39,7 +40,7 @@ enum TipaSelfUpdate {
         return URL(string: "apple-magnifier://install?url=\(encoded)")
     }
 
-    /// 对齐样板：LSApplicationWorkspace openSensitiveURL，再补 UIApplication.open。
+    /// 只提交一次，避免重复触发同一个安装。
     /// 不走 DocumentInteraction，避免弹「打开方式」菜单。
     static func openTrollStoreInstall(tipaHttpsURL: String, completion: ((Bool) -> Void)? = nil) {
         guard let url = trollInstallURL(tipaHttpsURL: tipaHttpsURL) else {
@@ -52,21 +53,8 @@ enum TipaSelfUpdate {
     /// 打开已有的 apple-magnifier:// 或 phonebase://（控制通道复用）。
     static func openTrollStore(url: URL, completion: ((Bool) -> Void)? = nil) {
         let run: () -> Void = {
-            // 样板先走 workspace；UIApplication 结果为准。
-            // workspace 已调用且 canOpenURL 为真时，允许 ui 回调 false 仍算成功（部分机型握手如此）。
-            let workspaceOk = openSensitiveURL(url)
-            let canOpen = UIApplication.shared.canOpenURL(url)
-            UIApplication.shared.open(url, options: [:]) { uiOk in
-                let ok = uiOk || (workspaceOk && canOpen)
-                if ok {
-                    AppRunLog.shared.append(
-                        "打开巨魔 ok workspace=\(workspaceOk ? 1 : 0) ui=\(uiOk ? 1 : 0) can=\(canOpen ? 1 : 0) scheme=\(url.scheme ?? "?")"
-                    )
-                } else {
-                    AppRunLog.shared.append(
-                        "打开巨魔失败 workspace=\(workspaceOk ? 1 : 0) ui=\(uiOk ? 1 : 0) can=\(canOpen ? 1 : 0) scheme=\(url.scheme ?? "?")"
-                    )
-                }
+            UIApplication.shared.open(url, options: [:]) { ok in
+                AppRunLog.shared.append(ok ? "已发起打开请求，等待安装确认" : "无法打开安装链接")
                 completion?(ok)
             }
         }
@@ -77,31 +65,15 @@ enum TipaSelfUpdate {
         }
     }
 
-    /// 样板同款：defaultWorkspace openSensitiveURL:withOptions:
-    @discardableResult
-    static func openSensitiveURL(_ url: URL) -> Bool {
-        guard let workspace = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type else {
-            return false
-        }
-        let selDefault = NSSelectorFromString("defaultWorkspace")
-        guard workspace.responds(to: selDefault),
-              let ws = workspace.perform(selDefault)?.takeUnretainedValue() as? NSObject
-        else { return false }
-        let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
-        guard ws.responds(to: sel) else { return false }
-        _ = ws.perform(sel, with: url, with: nil)
-        return true
-    }
-
     static func check(completion: @escaping (CheckResult) -> Void) {
-        // 1) 先问连过的 PC：本机 tipa 下好了没 → 优先局域网包
-        // 2) 问不到 / 没下好 → 再走 CDN 清单（手机自己从服务器下）
-        askPcReady { pcResult in
-            if let pcResult {
-                completion(pcResult)
-                return
+        fetchCdnManifest { result in
+            guard case .available(let local, let official) = result else { completion(result); return }
+            askPcReady { hint in
+                guard case .available(_, let mirror)? = hint, mirror.version == official.version,
+                      mirror.url.hasPrefix("http://") else { completion(result); return }
+                completion(.available(local: local, manifest: Manifest(version: official.version,
+                    url: mirror.url, notes: official.notes, sha256: official.sha256)))
             }
-            fetchCdnManifest(completion: completion)
         }
     }
 
@@ -115,7 +87,7 @@ enum TipaSelfUpdate {
         let local = localVersion
         func tryAt(_ index: Int) {
             if index >= peers.count {
-                completion(nil)
+                DispatchQueue.main.async { completion(nil) }
                 return
             }
             let ip = peers[index]
@@ -175,8 +147,8 @@ enum TipaSelfUpdate {
         tryAt(0)
     }
 
-    private static func fetchCdnManifest(completion: @escaping (CheckResult) -> Void) {
-        var req = URLRequest(url: manifestURL, timeoutInterval: 4)
+    static func fetchCdnManifest(completion: @escaping (CheckResult) -> Void) {
+        var req = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         URLSession.shared.dataTask(with: req) { data, resp, err in
             let local = localVersion
@@ -185,7 +157,7 @@ enum TipaSelfUpdate {
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code == 200, let data, !data.isEmpty else {
+            guard code == 200, resp?.url?.scheme == "https", let data, !data.isEmpty else {
                 DispatchQueue.main.async { completion(.failed("HTTP \(code)")) }
                 return
             }
@@ -201,11 +173,11 @@ enum TipaSelfUpdate {
             let version = str("version")
             let url = str("url")
             let notes = str("notes")
-            guard !version.isEmpty, url.hasPrefix("https://") || url.hasPrefix("http://") else {
+            guard !version.isEmpty, url.hasPrefix("https://") else {
                 DispatchQueue.main.async { completion(.failed("清单无效")) }
                 return
             }
-            let m = Manifest(version: version, url: url, notes: notes)
+            let m = Manifest(version: version, url: url, notes: notes, sha256: str("sha256"))
             DispatchQueue.main.async {
                 if cmpVer(version, local) > 0 {
                     completion(.available(local: local, manifest: m))
@@ -214,42 +186,6 @@ enum TipaSelfUpdate {
                 }
             }
         }.resume()
-    }
-
-    /// 下载 tipa 到 Documents，供 DocumentInteraction 打开。
-    static func downloadTipa(manifest: Manifest, progress: ((Double) -> Void)? = nil, completion: @escaping (Result<URL, Error>) -> Void) {
-        guard let remote = URL(string: manifest.url) else {
-            completion(.failure(NSError(domain: "TipaSelfUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "坏 URL"])))
-            return
-        }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dest = docs.appendingPathComponent("PhoneBase_\(manifest.version).tipa")
-        try? FileManager.default.removeItem(at: dest)
-
-        let task = URLSession.shared.downloadTask(with: remote) { tmp, resp, err in
-            if let err {
-                DispatchQueue.main.async { completion(.failure(err)) }
-                return
-            }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code == 200, let tmp else {
-                DispatchQueue.main.async {
-                    completion(.failure(NSError(domain: "TipaSelfUpdate", code: code, userInfo: [NSLocalizedDescriptionKey: "下载失败 HTTP \(code)"])))
-                }
-                return
-            }
-            do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: tmp, to: dest)
-                DispatchQueue.main.async { completion(.success(dest)) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-        task.resume()
     }
 
     /// 启动时：确认装后版本；仅在本机已相对装前 baseline 升高且达到 expect 时清标记。
@@ -298,19 +234,4 @@ enum TipaSelfUpdate {
         return String(name[r])
     }
 
-    /// 兼容旧调用：武装后样板式直跳巨魔。
-    @discardableResult
-    static func openInstall(manifest: Manifest, completion: ((Bool) -> Void)? = nil) -> Bool {
-        guard trollInstallURL(tipaHttpsURL: manifest.url) != nil else {
-            completion?(false)
-            return false
-        }
-        let ver = manifest.version
-        let tipaURL = manifest.url
-        DispatchQueue.global(qos: .userInitiated).async {
-            HelperLauncher.armPostUpdate(expectVersion: ver)
-            openTrollStoreInstall(tipaHttpsURL: tipaURL, completion: completion)
-        }
-        return true
-    }
 }

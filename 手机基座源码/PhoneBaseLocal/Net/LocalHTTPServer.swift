@@ -4,7 +4,9 @@ import CommonCrypto
 
 /// BSD socket HTTP 服务。
 final class LocalHTTPServer {
-    private let port: UInt16
+    private(set) var port: UInt16
+    private let package: (path: String, bytes: Data)?
+    var onPackageRead: (() -> Void)?
     private var listenFd: Int32 = -1
     private var running = false
     /// 每连接并发处理，避免一个慢连接堵住后续 /api/info 探测
@@ -34,8 +36,10 @@ final class LocalHTTPServer {
     /// USB 口（11021）不发 Bonjour，避免和 Wi‑Fi 11019 抢名
     var advertiseBonjour: Bool = true
 
-    init(port: UInt16) {
+    init(port: UInt16, package: (path: String, bytes: Data)? = nil) {
         self.port = port
+        self.package = package
+        if package != nil { advertiseBonjour = false }
     }
 
     func start() throws {
@@ -56,7 +60,7 @@ final class LocalHTTPServer {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: in_addr_t(0))
+        addr.sin_addr = in_addr(s_addr: package == nil ? 0 : inet_addr("127.0.0.1"))
 
         let bindOk = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -74,6 +78,16 @@ final class LocalHTTPServer {
             throw ServerError.listen(errno)
         }
 
+        if port == 0 {
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let result = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &len)
+                }
+            }
+            guard result == 0 else { stop(); throw ServerError.socket }
+            port = UInt16(bigEndian: addr.sin_port)
+        }
         running = true
         acceptCount = 0
         NSLog("[HTTP] BSD listen ready port=%u fd=%d", port, fd)
@@ -88,6 +102,7 @@ final class LocalHTTPServer {
         bonjour?.stop()
         bonjour = nil
         if listenFd >= 0 {
+            Darwin.shutdown(listenFd, SHUT_RDWR)
             Darwin.close(listenFd)
             listenFd = -1
         }
@@ -234,6 +249,16 @@ final class LocalHTTPServer {
         let method = String(parts[0])
         let rawTarget = String(parts[1])
         let path = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
+        if let package {
+            guard path == package.path, method == "GET" || method == "HEAD" else {
+                respond(fd: fd, status: 404, contentType: "text/plain", body: Data())
+                return false
+            }
+            let sent = respond(fd: fd, status: 200, contentType: "application/octet-stream",
+                               body: package.bytes, headOnly: method == "HEAD")
+            if sent && method == "GET" { onPackageRead?() }
+            return false
+        }
         let query = Self.parseQuery(rawTarget)
 
         var headers: [String: String] = [:]
@@ -331,7 +356,8 @@ final class LocalHTTPServer {
         return true
     }
 
-    private func respond(fd: Int32, status: Int, contentType: String, body: Data) {
+    @discardableResult
+    private func respond(fd: Int32, status: Int, contentType: String, body: Data, headOnly: Bool = false) -> Bool {
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -348,10 +374,17 @@ final class LocalHTTPServer {
         header += "X-PhoneBase: local\r\n"
         header += "\r\n"
         var packet = Data(header.utf8)
-        packet.append(body)
-        _ = packet.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return Darwin.send(fd, base, packet.count, 0)
+        if !headOnly { packet.append(body) }
+        return packet.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return false }
+                sent += n
+            }
+            return true
         }
     }
 

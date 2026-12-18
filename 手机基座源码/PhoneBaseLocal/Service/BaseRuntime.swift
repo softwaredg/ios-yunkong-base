@@ -44,22 +44,24 @@ final class BaseRuntime {
         return q
     }()
     private static let memQueueKey = DispatchSpecificKey<UInt8>()
-    /// 启动 / soft 后的 footprint 基线；慢爬超阈值则硬交班
+    /// 空闲 4MB / 有观众 24MB 仅用于诊断，绝对占用由 MemoryGuard 处理。
     private var memBaselineFootprint: UInt64 = 0
-    private var lastMemCreepSoftAt: Date?
-    /// softRestart（硬退失败兜底 / 控制软重启）回收失败连击 → 再硬退
-    private var memCreepSoftFailStreak = 0
+    private var previousSample: (baseline: UInt64, idle: Bool, bytes: UInt64)?
+    private var growthSamples = 0
+    // 仅在 memWorkQueue 读写。停止服务时让旧的延迟检查失效。
+    private var recoveryID: UUID?
+    private let diagnostics = StreamDiagnostics()
+    private var videoHealthTimer: DispatchSourceTimer?
+    private var pressureSource: DispatchSourceMemoryPressure?
     private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
-    private let memCreepSoftFailBeforeHard = 2
-    /// 有观众时慢爬阈值 → 硬交班（相对本场开播基线）
     private let memCreepDeltaBytes: UInt64 = 24 * 1024 * 1024
-    /// 空闲 clients=0：停采后重定基线，再爬 4MB 硬交班（约 27KB/min → ~2.5h）
     private let memCreepIdleDeltaBytes: UInt64 = 4 * 1024 * 1024
-    private let memCreepMinInterval: TimeInterval = 30 * 60
     /// 0→有观众 / 有观众→0 后各重定一次基线，避免 delta 从开机值虚高
     private var memBaselineAwaitIdleRebase = false
     private var memBaselineAwaitLiveRebase = false
     private var lastIdleOrientationPollAt: Date?
+    /// Home 后短暂强制竖屏：物理仍横持时 UIDevice 会继续报 3/4，桌面否则侧着显示 SpringBoard。
+    private var shellPortraitUntil: Date?
 
     private init() {
         let size = DeviceIdentity.screenSize()
@@ -155,15 +157,18 @@ final class BaseRuntime {
         publisher.onTimestampUs = { [weak self] ts in
             self?.controlHub.latestFrameTimestampUs = ts
         }
+        capture.onCaptureSkip = { [weak self] failed in
+            self?.publisher.noteCaptureSkip(failed: failed)
+        }
         capture.onPixelBuffer = { [weak self] buffer, pts in
             self?.publisher.encode(buffer: buffer, presentationTime: pts)
         }
 
-        MemoryGuard.shared.onTrim = { [weak self] bytes in
-            self?.memWorkQueue.async { self?.handleMemoryTrim(bytes: bytes) }
+        MemoryGuard.shared.onTrim = { [weak self] _ in
+            self?.memWorkQueue.async { self?.beginRecovery(hard: false) }
         }
-        MemoryGuard.shared.onOverLimit = { [weak self] bytes in
-            self?.memWorkQueue.async { self?.handleMemoryHard(bytes: bytes) }
+        MemoryGuard.shared.onOverLimit = { [weak self] _ in
+            self?.memWorkQueue.async { self?.beginRecovery(hard: true) }
         }
         MemoryGuard.shared.onRecovered = { [weak self] in
             self?.memWorkQueue.async {
@@ -179,12 +184,50 @@ final class BaseRuntime {
         }
         syncCaptureRateFromSettings()
         startMemMetricsTimer()
+        startVideoHealthTimer()
         // FBSOrientationObserver 延到真正读朝向时再 bootstrap
     }
 
     /// 长连诊断：clients/lanes/footprint，便于确认泄漏是否收敛
+    // 两次连续采样确认同一路异常；发送拥塞只记录，不拆编码器。
+    private func startVideoHealthTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "phonebase.video.health", qos: .utility))
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isRunning else { return }
+            let health = self.publisher.videoHealth
+            let action = self.diagnostics.sample(health)
+            guard let epoch = health["epoch"] as? Int else { return }
+            for key in action.encoders {
+                self.publisher.recoverOutput(key: key, epoch: epoch) { [weak self] in
+                    self?.diagnostics.noteAttempt(capture: false)
+                }
+            }
+            if action.capture {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isRunning, self.capture.isActive else { return }
+                    let current = self.publisher.videoHealth
+                    guard current["epoch"] as? Int == epoch,
+                          StreamDiagnostics.captureMissing(current) else { return }
+                    self.capture.stop(releasePool: true)
+                    self.capture.start(keepTimeline: true)
+                    self.diagnostics.noteAttempt(capture: true)
+                }
+            }
+        }
+        videoHealthTimer = timer
+        timer.resume()
+    }
+
     private func startMemMetricsTimer() {
         if memMetricsTimer != nil { return }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: memWorkQueue)
+        pressure.setEventHandler { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.trimCaches(reason: "system-pressure")
+        }
+        pressureSource = pressure
+        pressure.resume()
         let t = DispatchSource.makeTimerSource(queue: memWorkQueue)
         t.schedule(deadline: .now() + 60, repeating: 60)
         t.setEventHandler { [weak self] in self?.logMemMetricsIfDue() }
@@ -203,6 +246,8 @@ final class BaseRuntime {
         lastMemMetricsAt = now
         let counts = publisher.sessionCounts
         var fp = MemoryGuard.physFootprint()
+        diagnostics.memory(fp)
+        guard fp > 0 else { return }
         if memBaselineFootprint == 0 {
             memBaselineFootprint = fp
         }
@@ -220,6 +265,7 @@ final class BaseRuntime {
             publisher.discardPendingFrames()
             publisher.releaseEncodersIdle()
             fp = MemoryGuard.physFootprint()
+            guard fp > 0 else { return }
             if memBaselineAwaitIdleRebase {
                 memBaselineFootprint = fp
                 memBaselineAwaitIdleRebase = false
@@ -235,26 +281,29 @@ final class BaseRuntime {
         AppRunLog.shared.append(
             "mem · footprint=\(fp) delta=\(delta) baseline=\(memBaselineFootprint) clients=\(counts.clients) lanes=\(counts.lanes) capture=\(capOn ? "on" : "off") poolBusy=\(capture.poolBusySkips)"
         )
-        // 空闲 4MB / 有观众 24MB（相对 rebase 后基线）→ 硬交班换进程
-        let clientsNow = publisher.sessionCounts.clients
-        let creepLimit = clientsNow <= 0 ? memCreepIdleDeltaBytes : memCreepDeltaBytes
-        if delta >= creepLimit {
-            let cooled: Bool
-            if let last = lastMemCreepSoftAt {
-                cooled = now.timeIntervalSince(last) >= memCreepMinInterval
-            } else {
-                cooled = true
-            }
-            if cooled {
-                lastMemCreepSoftAt = now
-                let clientsFinal = publisher.sessionCounts.clients
-                let why = clientsFinal <= 0 ? "mem-creep-idle" : "mem-creep-live"
-                AppRunLog.shared.append(
-                    "mem-creep · hardExit(\(clientsFinal <= 0 ? "idle" : "live")) delta=\(delta) footprint=\(fp) baseline=\(memBaselineFootprint) clients=\(clientsFinal)"
-                )
-                hardExitForMemory(bytes: fp, reason: why)
-            }
+        // 同一阶段连续三次上升且累计超过观察线时记日志，不打断视频。
+        let limit = idleNow ? memCreepIdleDeltaBytes : memCreepDeltaBytes
+        if let prev = previousSample, prev.idle == idleNow,
+           prev.baseline == memBaselineFootprint, fp > prev.bytes {
+            growthSamples += 1
+        } else {
+            growthSamples = 0
         }
+        previousSample = (memBaselineFootprint, idleNow, fp)
+        if growthSamples >= 3, delta >= limit {
+            AppRunLog.shared.append("mem-trend · idle=\(idleNow) delta=\(delta) samples=\(growthSamples) footprint=\(fp)")
+        }
+    }
+
+    /// 压力通知只清缓存。投屏时保留采集、编码和待发送关键帧。
+    private func trimCaches(reason: String) {
+        let before = MemoryGuard.physFootprint()
+        publisher.discardBacklogForPressure()
+        publisher.releaseEncodersIdle()
+        PixelBufferScaler.releasePools()
+        URLCache.shared.removeAllCachedResponses()
+        malloc_zone_pressure_relief(nil, 0)
+        AppRunLog.shared.append("mem-cache · \(reason) before=\(before) after=\(MemoryGuard.physFootprint())")
     }
 
     /// 样板 trimmedForPressure：只压有效档一次，不刷 soft 日志。
@@ -268,7 +317,6 @@ final class BaseRuntime {
             return
         }
         notify("内存偏高 · 已压画质(有效档) 30fps/3Mbps/720 footprint=\(bytes)")
-        releaseUnusedMemory(reason: "trim")
     }
 
     /// 对齐样板 releaseUnusedMemory：拆池、清编码器积压、向 malloc 施压。
@@ -366,6 +414,7 @@ final class BaseRuntime {
     }
 
     private func hardExitForMemory(bytes: UInt64, reason: String) {
+        AppRunLog.shared.append("内存保护重启 · \(reason) · \(bytes) bytes")
         MemoryGuard.shared.markRestarting()
         notify(
             "内存仍高 · 硬重启并由看门狗拉起 footprint=\(bytes) reason=\(reason)"
@@ -398,32 +447,63 @@ final class BaseRuntime {
         }
     }
 
-    /// 硬阈：先压画质 trim 一次；仍超限或 ≥800MB → 直接硬交班（软重启清不掉台阶内存）。
-    private func handleMemoryHard(bytes: UInt64) {
-        if !VideoSettingsStore.shared.isPressureTrimmed {
-            handleMemoryTrim(bytes: bytes)
+    private func beginRecovery(hard: Bool) {
+        guard isRunning, MemoryGuard.shared.automatic else { return }
+        let bytes = MemoryGuard.physFootprint()
+        if hard {
+            guard bytes >= MemoryGuard.shared.memoryLimitBytes else { return }
+        } else if bytes < MemoryGuard.shared.trimThresholdBytes {
+            return
         }
         if bytes >= memVetoBytes {
+            recoveryID = nil
             hardExitForMemory(bytes: bytes, reason: "memory-guard-veto-800")
             return
         }
-        if injector.controlInputPending {
-            MemoryGuard.shared.markWaitingIdle()
-            return
+        guard recoveryID == nil else { return }
+        let id = UUID()
+        recoveryID = id
+        trimCaches(reason: "memory-guard")
+        observeRecovery(id, stage: .caches, hard: hard)
+    }
+
+    private enum RecoveryStage: String { case caches, quality, buffers }
+
+    private func observeRecovery(_ id: UUID, stage: RecoveryStage, hard: Bool) {
+        let delay: TimeInterval = stage == .caches ? 2 : 3
+        memWorkQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.recoveryID == id else { return }
+            self.recoveryID = nil
+            guard self.isRunning, MemoryGuard.shared.automatic else { return }
+            let after = MemoryGuard.physFootprint()
+            guard after > 0 else { return }
+            AppRunLog.shared.append("mem-check · \(stage.rawValue) footprint=\(after)")
+            if after >= self.memVetoBytes {
+                self.hardExitForMemory(bytes: after, reason: "memory-guard-veto-800")
+                return
+            }
+            if stage == .caches {
+                guard after >= MemoryGuard.shared.trimThresholdBytes else { return }
+                if !self.trimmedForPressure { self.handleMemoryTrim(bytes: after) }
+                self.recoveryID = id
+                self.observeRecovery(id, stage: .quality, hard: hard)
+                return
+            }
+            // 只有通过硬阈持续时间和冷却检查的回调可以升级。
+            guard hard else { return }
+            if after < MemoryGuard.shared.memoryLimitBytes { return }
+            if self.injector.controlInputPending {
+                MemoryGuard.shared.markWaitingIdle()
+                return
+            }
+            if stage == .quality {
+                self.releaseUnusedMemory(reason: "memory-guard")
+                self.recoveryID = id
+                self.observeRecovery(id, stage: .buffers, hard: true)
+                return
+            }
+            self.hardExitForMemory(bytes: after, reason: "memory-guard-hard")
         }
-        releaseUnusedMemory(reason: "memory-guard")
-        let after = MemoryGuard.physFootprint()
-        if after >= memVetoBytes {
-            hardExitForMemory(bytes: after, reason: "memory-guard-veto-800")
-            return
-        }
-        if after < MemoryGuard.shared.memoryLimitBytes {
-            notify("内存回落 · memory-guard · footprint=\(bytes)→\(after)")
-            logMemMetricsIfDue()
-            return
-        }
-        // 拆池后仍超硬阈：直接硬退换进程（不再 soft 连击拖延）
-        hardExitForMemory(bytes: after, reason: "memory-guard-hard")
     }
 
     private func handleRunLog(method: String, path: String) -> Data {
@@ -489,7 +569,7 @@ final class BaseRuntime {
     }
 
     /// 对齐官方 soft restart：拆池 + 重建 capture/encoder，WS 不断。
-    /// 仅 footprint 明显下降才 refreshMemBaseline；连续回收失败 → hardExit。
+    /// 回收幅度仅作诊断。持续超限由 MemoryGuard 统一判断。
     @discardableResult
     func softRestart(reason: String, detail: String? = nil, note: Bool = true) -> Bool {
         let run: () -> Bool = { [weak self] in
@@ -508,11 +588,10 @@ final class BaseRuntime {
             let dropped = before > after ? before - after : 0
             let reclaimed =
                 dropped >= self.memSoftReclaimMinDrop
-                || after + self.memCreepIdleDeltaBytes / 2 <= max(self.memBaselineFootprint, 1)
-            if reclaimed {
-                self.memCreepSoftFailStreak = 0
+                || after + self.memSoftReclaimMinDrop <= self.memBaselineFootprint
+            if after > 0, reclaimed {
                 // 只允许基线下降或持平，禁止「假回收」把基线抬到高水位
-                let next = MemoryGuard.physFootprint()
+                let next = after
                 if self.memBaselineFootprint == 0 || next <= self.memBaselineFootprint {
                     self.memBaselineFootprint = next
                 }
@@ -522,16 +601,9 @@ final class BaseRuntime {
                 self.notify(msg)
                 return true
             }
-            self.memCreepSoftFailStreak += 1
             AppRunLog.shared.append(
-                "softRestart 回收不足 · \(reason) before=\(before) after=\(after) drop=\(dropped) streak=\(self.memCreepSoftFailStreak)"
+                "softRestart 回收不足 · \(reason) before=\(before) after=\(after) drop=\(dropped)"
             )
-            // 硬交班失败兜底的 soft 不得再 escalate hard，避免 hard↔soft 递归
-            if reason != "memory-guard-hard-fallback",
-               self.memCreepSoftFailStreak >= self.memCreepSoftFailBeforeHard {
-                self.hardExitForMemory(bytes: after, reason: "mem-creep-soft-fail")
-                return false
-            }
             var msg = "已重启 · \(reason)（回收不足未改基线）"
             if let detail, !detail.isEmpty { msg += " · \(detail)" }
             self.notify(msg)
@@ -619,6 +691,7 @@ final class BaseRuntime {
         do {
             try startListeners()
             syncCaptureRateFromSettings()
+            diagnostics.reset()
             isRunning = true
             MemoryGuard.shared.start()
             if MemoryGuard.shared.trimmedForPressure {
@@ -629,7 +702,6 @@ final class BaseRuntime {
             BackgroundKeepAlive.shared.start()
             setStreamingActive(false)
             refreshMemBaseline()
-            memCreepSoftFailStreak = 0
             if notifyStatus {
                 notify(startupMessage(retired: retired.killed, extra: nil))
             }
@@ -642,6 +714,7 @@ final class BaseRuntime {
             do {
                 try startListeners()
                 syncCaptureRateFromSettings()
+                diagnostics.reset()
                 isRunning = true
                 MemoryGuard.shared.start()
                 if MemoryGuard.shared.trimmedForPressure {
@@ -652,7 +725,6 @@ final class BaseRuntime {
                 BackgroundKeepAlive.shared.start()
                 setStreamingActive(false)
                 refreshMemBaseline()
-                memCreepSoftFailStreak = 0
                 if notifyStatus {
                     notify(startupMessage(retired: retired.killed + freed.killed, extra: "二次清理后启动 ✓"))
                 }
@@ -675,6 +747,7 @@ final class BaseRuntime {
         server.stop()
         usbServer.stop()
         isRunning = false
+        memWorkQueue.async { [weak self] in self?.recoveryID = nil }
         MemoryGuard.shared.stop()
         BackgroundKeepAlive.shared.stop()
         notify("服务已停止")
@@ -739,12 +812,36 @@ final class BaseRuntime {
 
     private func publishCurrentOrientation() {
         // FBS 跟前台 App 界面朝向；无则 UIDevice（巨魔环境默认有 FBS）
-        let next = InterfaceOrientationWatch.currentRaw(fallbackLast: lastPublishedOrientation)
+        var next = InterfaceOrientationWatch.currentRaw(fallbackLast: lastPublishedOrientation)
+        if let until = shellPortraitUntil {
+            if Date() < until {
+                // SpringBoard 竖屏；横持时仍报竖屏，避免桌面横窗侧着
+                next = 1
+            } else {
+                shellPortraitUntil = nil
+            }
+        }
         guard next != lastPublishedOrientation else { return }
         lastPublishedOrientation = next
         controlHub.publishOrientation(next)
         geometryRevision += 1
         NSLog("[Runtime] orientation=%d", next)
+    }
+
+    /// PC/本机 Home 后：先广播竖屏，再保持数秒，等 UIDevice 回到竖持或横屏游戏重新上报。
+    func forceShellPortraitAfterHome() {
+        shellPortraitUntil = Date().addingTimeInterval(4)
+        let next = 1
+        guard next != lastPublishedOrientation else {
+            // 已是 1 也要 bump，触发桌面重布局
+            controlHub.publishOrientation(next, force: true)
+            geometryRevision += 1
+            return
+        }
+        lastPublishedOrientation = next
+        controlHub.publishOrientation(next, force: true)
+        geometryRevision += 1
+        NSLog("[Runtime] orientation=%d (home→portrait shell)", next)
     }
 
     func setStreamingActive(_ active: Bool) {
@@ -834,8 +931,11 @@ final class BaseRuntime {
             "usbProtocol": "phonebase-usb-v1",
             "usbPort": Int(usbPort),
             "encoder": publisher.encoderStats,
+            "videoHealth": publisher.videoHealth,
+            "runtimeStats": diagnostics.snapshot(),
             "videoSettings": VideoSettingsStore.shared.status,
             "memoryGuard": MemoryGuard.shared.status,
+            "verifiedUpdate": true,
             "release": [
                 "product": "local",
                 "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0",
@@ -855,5 +955,131 @@ final class BaseRuntime {
             body["usbTransport"] = true
         }
         return (try? JSONSerialization.data(withJSONObject: body, options: [])) ?? Data()
+    }
+}
+
+/// 每次服务启动重置。只保留当前统计和最近 8 个事件，完整历史交给现有运行日志。
+private final class StreamDiagnostics {
+    private let lock = NSLock()
+    private var start = ProcessInfo.processInfo.systemUptime
+    private var baseline: UInt64 = 0
+    private var peak: UInt64 = 0
+    private var previous: (epoch: Int, time: TimeInterval, totals: [Int])?
+    private var rates = [0, 0, 0]
+    private var history: [String] = []
+    private var captureAttempts = 0
+    private var encoderAttempts = 0
+    private var lastState = "idle"
+    private var lastCaptureAttempt = -Double.infinity
+    private var previousMissing = false
+    private var previousLanes = Set<String>()
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        start = ProcessInfo.processInfo.systemUptime
+        baseline = MemoryGuard.physFootprint()
+        peak = baseline
+        previous = nil
+        rates = [0, 0, 0]
+        captureAttempts = 0
+        encoderAttempts = 0
+        history.removeAll()
+        lastState = "idle"
+        lastCaptureAttempt = -Double.infinity
+        previousMissing = false
+        previousLanes.removeAll()
+    }
+
+    func memory(_ bytes: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        peak = max(peak, bytes)
+    }
+
+    private func record(_ event: String) {
+        let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
+        history.insert("+\(elapsed)s \(event)", at: 0)
+        if history.count > 8 { history.removeLast() }
+        AppRunLog.shared.append("video-health · \(event)")
+    }
+
+    func noteAttempt(capture: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if capture { captureAttempts += 1 } else { encoderAttempts += 1 }
+        record(capture ? "重建采集" : "重建单路编码器")
+    }
+
+    static func captureMissing(_ health: [String: Any]) -> Bool {
+        let streams = health["streams"] as? [[String: Any]] ?? []
+        let active = streams.filter { ($0["state"] as? String) != "parked" }
+        return !active.isEmpty && active.allSatisfy { ($0["state"] as? String) == "capture-stalled" }
+    }
+
+    func sample(_ health: [String: Any]) -> (capture: Bool, encoders: Set<String>) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let state = health["state"] as? String ?? "busy"
+        lock.lock()
+        defer { lock.unlock() }
+        if state == "busy" {
+            previousMissing = false
+            previousLanes.removeAll()
+            return (false, [])
+        }
+        if state != lastState {
+            if state.contains("stalled") || state.contains("errors") || state.contains("backpressure") {
+                record(state)
+            } else if lastState.contains("stalled") || lastState.contains("errors") || lastState.contains("backpressure") {
+                record("状态变为 \(state)")
+            }
+            lastState = state
+        }
+        guard let epoch = health["epoch"] as? Int else {
+            if previous != nil { rates = [0, 0, 0] }
+            previous = nil
+            previousMissing = false
+            previousLanes.removeAll()
+            return (false, [])
+        }
+        peak = max(peak, MemoryGuard.physFootprint())
+        let totals = ["captured", "encoded", "written"].map { health[$0] as? Int ?? 0 }
+        if let p = previous, p.epoch == epoch, now > p.time, now - p.time < 12 {
+            rates = totals.indices.map { Int((Double(totals[$0] - p.totals[$0]) / (now - p.time)).rounded()) }
+        } else {
+            rates = [0, 0, 0]
+            previousMissing = false
+            previousLanes.removeAll()
+        }
+        previous = (epoch, now, totals)
+        let missing = Self.captureMissing(health)
+        let capture = missing && previousMissing && now - lastCaptureAttempt >= 60
+        if capture { lastCaptureAttempt = now }
+        previousMissing = missing
+        let streams = health["streams"] as? [[String: Any]] ?? []
+        let stalled = Set(streams.compactMap { row -> String? in
+            guard row["state"] as? String == "encoder-output-stalled" else { return nil }
+            return row["lane"] as? String
+        })
+        let confirmed = previousLanes.intersection(stalled)
+        previousLanes = stalled
+        return (capture, confirmed)
+    }
+
+    func snapshot() -> [String: Any] {
+        let current = MemoryGuard.physFootprint()
+        lock.lock()
+        defer { lock.unlock() }
+        peak = max(current, peak)
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
+        var result: [String: Any] = [
+            "uptime": Int(elapsed), "peak": peak, "bytes": current, "fps": rates,
+            "captureAttempts": captureAttempts, "encoderAttempts": encoderAttempts,
+            "events": history
+        ]
+        if elapsed >= 300, baseline > 0, current > 0 {
+            result["mibPerHour"] = (Double(current) - Double(baseline)) * 3600 / elapsed / 1048576
+        }
+        return result
     }
 }

@@ -6,6 +6,10 @@ protocol TouchInjector: AnyObject {
     func pressHome()
     /// 双击 Home → 多任务/App Switcher
     func pressAppSwitcher()
+    /// 电源键短按 → 锁屏
+    func pressPower()
+    func pressVolumeUp()
+    func pressVolumeDown()
     func injectText(_ text: String)
     func injectKey(_ key: String)
     /// 样板 waiting-idle：指针按住时勿硬重启
@@ -41,6 +45,18 @@ final class LogTouchInjector: TouchInjector {
 
     func pressAppSwitcher() {
         NSLog("[Touch] app-switcher")
+    }
+
+    func pressPower() {
+        NSLog("[Touch] power")
+    }
+
+    func pressVolumeUp() {
+        NSLog("[Touch] volumeUp")
+    }
+
+    func pressVolumeDown() {
+        NSLog("[Touch] volumeDown")
     }
 
     func injectText(_ text: String) {

@@ -57,10 +57,10 @@ final class ControlHub {
     }
 
     /// 手机横竖变化 → revision++ 并广播 geometry，桌面窗据此自动旋转
-    func publishOrientation(_ next: Int) {
+    func publishOrientation(_ next: Int, force: Bool = false) {
         guard (1 ... 8).contains(next) else { return }
         lock.lock()
-        guard next != orientation else {
+        guard force || next != orientation else {
             lock.unlock()
             return
         }
@@ -201,12 +201,24 @@ final class ControlHub {
             }
         case "button":
             let seq = intVal(obj["seq"]) ?? 0
-            let btn = obj["button"] as? String ?? ""
+            let btn = (obj["button"] as? String ?? "").lowercased()
             if btn == "home" {
                 injector.pressHome()
+                DispatchQueue.main.async {
+                    BaseRuntime.shared.forceShellPortraitAfterHome()
+                }
                 ack(session, seq: seq, ok: true)
             } else if btn == "app-switcher" || btn == "task-switcher" {
                 injector.pressAppSwitcher()
+                ack(session, seq: seq, ok: true)
+            } else if btn == "power" || btn == "lock" {
+                injector.pressPower()
+                ack(session, seq: seq, ok: true)
+            } else if btn == "volumeup" || btn == "volume+" {
+                injector.pressVolumeUp()
+                ack(session, seq: seq, ok: true)
+            } else if btn == "volumedown" || btn == "volume-" {
+                injector.pressVolumeDown()
                 ack(session, seq: seq, ok: true)
             } else {
                 ack(session, seq: seq, ok: false, error: "unsupported button")
@@ -214,6 +226,9 @@ final class ControlHub {
         case "home":
             let seq = intVal(obj["seq"]) ?? 0
             injector.pressHome()
+            DispatchQueue.main.async {
+                BaseRuntime.shared.forceShellPortraitAfterHome()
+            }
             ack(session, seq: seq, ok: true)
         case "app-switcher":
             let seq = intVal(obj["seq"]) ?? 0
@@ -238,6 +253,29 @@ final class ControlHub {
             }
             injector.injectKey(key)
             ack(session, seq: seq, ok: true)
+        case "prepare-update":
+            let seq = intVal(obj["seq"]) ?? 0
+            guard let version = obj["version"] as? String, let sha = obj["sha256"] as? String else {
+                ack(session, seq: seq, ok: false, error: "缺少更新清单")
+                return
+            }
+            VerifiedUpdate.prepare(version: version, lan: obj["lanUrl"] as? String, expected: sha) { [weak self, weak session] result in
+                guard let self, let session else { return }
+                switch result {
+                case .failure(let error):
+                    self.ack(session, seq: seq, ok: false, error: error.localizedDescription)
+                case .success(let package):
+                    // Keep the serving process alive until the installer receives every byte.
+                    VerifiedUpdate.afterRead(package) {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            HelperLauncher.armPostUpdate(expectVersion: version)
+                        }
+                    }
+                    TipaSelfUpdate.openTrollStoreInstall(tipaHttpsURL: package.url) { ok in
+                        self.ack(session, seq: seq, ok: ok, error: ok ? nil : "打开失败，请用基座内的分享安装包")
+                    }
+                }
+            }
         case "open-url":
             // PC「更新基座」：直接跳巨魔，不经 Safari；ack 以系统 open 结果为准
             let seq = intVal(obj["seq"]) ?? 0

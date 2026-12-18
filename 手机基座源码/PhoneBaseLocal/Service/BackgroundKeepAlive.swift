@@ -9,12 +9,16 @@ final class BackgroundKeepAlive {
     private var observers: [NSObjectProtocol] = []
     private var watchTimer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "cn.iosmirror.base.keepalive")
+    /// 打断/系统回收后续播连续失败次数：4 拍（约 60s）仍播不动才重建 player
+    private var watchPlayFailStreak = 0
+    private var lastFailLogAt = Date.distantPast
 
     func start() {
-        // Helper 听 11019 必须保活：关掉后装后回桌面 / 主 UI 退后进程被挂，投屏就「没法自动启动」。
-        // 主 UI 默认仍关（减 idle footprint）；强制：defaults write … local.keepalive.enabled -bool YES/NO
+        // 主 UI 与 Helper 都默认开保活：主 UI 切后台/锁屏后被挂起，同容器里的 Helper
+        // 也会被一起回收，11019 不再响应，就出现「用着用着断开、只能手动打开基座」。
+        // 关闭：defaults write <bundle> local.keepalive.enabled -bool NO
         let override = UserDefaults.standard.object(forKey: "local.keepalive.enabled") as? Bool
-        let enabled = override ?? ProcessRole.isHelper
+        let enabled = override ?? true
         guard enabled else {
             queue.async { [weak self] in self?.stopLocked() }
             return
@@ -46,6 +50,7 @@ final class BackgroundKeepAlive {
         observers.removeAll()
         player?.stop()
         player = nil
+        watchPlayFailStreak = 0
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
@@ -61,19 +66,29 @@ final class BackgroundKeepAlive {
             p.volume = 0.01
             p.prepareToPlay()
             guard p.play() else {
-                NSLog("[KeepAlive] play failed reason=%@", reason)
-                AppRunLog.shared.append("keepalive · play failed · \(reason)")
+                watchPlayFailStreak = 0
+                logFailureThrottled("keepalive · play failed · \(reason)")
                 return
             }
             player = p
+            watchPlayFailStreak = 0
             NSLog("[KeepAlive] audio on reason=%@", reason)
             if reason != "start", reason != "watch-ok" {
                 AppRunLog.shared.append("keepalive · restart · \(reason)")
             }
         } catch {
+            watchPlayFailStreak = 0
             NSLog("[KeepAlive] start error: %@", error.localizedDescription)
-            AppRunLog.shared.append("keepalive · error · \(error.localizedDescription)")
+            logFailureThrottled("keepalive · error · \(error.localizedDescription)")
         }
+    }
+
+    /// 音频被打断期间 watch 每 15s 重试一次；失败日志 60s 内只记一条，避免刷屏
+    private func logFailureThrottled(_ line: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastFailLogAt) >= 60 else { return }
+        lastFailLogAt = now
+        AppRunLog.shared.append(line)
     }
 
     private func installObserversIfNeeded() {
@@ -92,8 +107,9 @@ final class BackgroundKeepAlive {
                     if type == .ended {
                         self.rebuildPlayer(reason: "interruption-ended")
                     } else if type == .began {
-                        // 打断中：标记需重建；ended 时再开
-                        self.player = nil
+                        // 打断中：保留 player 引用，不置 nil；ended 丢了还有 15s watch 续播。
+                        // （原先直接置 nil，遇到只来 began 不回 ended 的系统事件保活就永久失效）
+                        self.watchPlayFailStreak = 0
                     }
                 }
             }
@@ -112,13 +128,24 @@ final class BackgroundKeepAlive {
     private func startWatchIfNeeded() {
         if watchTimer != nil { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 60, repeating: 60)
+        // 15s 一拍：保活一旦停掉，到系统挂起前必须能自愈（看门狗只在后台运行时有效）
+        t.schedule(deadline: .now() + 15, repeating: 15)
         t.setEventHandler { [weak self] in
             guard let self else { return }
             if let player = self.player {
-                if player.isPlaying { return }
+                if player.isPlaying {
+                    self.watchPlayFailStreak = 0
+                    return
+                }
                 // 先续播，勿每次 new AVAudioPlayer(data:) 拷贝 WAV
-                if player.play() { return }
+                if player.play() {
+                    self.watchPlayFailStreak = 0
+                    return
+                }
+                // 打断未结束（如通话中）先保留 player 每拍重试；连续 4 拍约 60s 再重建
+                self.watchPlayFailStreak += 1
+                if self.watchPlayFailStreak < 4 { return }
+                self.watchPlayFailStreak = 0
             }
             self.rebuildPlayer(reason: "watch-not-playing")
         }
