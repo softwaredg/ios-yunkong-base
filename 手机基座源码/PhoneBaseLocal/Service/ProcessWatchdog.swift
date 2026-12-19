@@ -15,6 +15,9 @@ enum ProcessWatchdog {
     /// - Returns: Helper 是否已在 11019 健康听口（waitHealthy 时）；失败则调用方应软恢复，勿盲目 exit。
     @discardableResult
     static func spawnDeferredRelaunch(delayMs: UInt32 = 1500, waitHealthy: Bool = true) -> Bool {
+        guard !ServeIntent.userStoppedBefore else { return false }
+        ServeIntent.setHandoff(true)
+        defer { ServeIntent.setHandoff(false) }
         // Helper / 主进程硬交班前都必须先让出 11019，否则：
         // 1) 健康检查立刻「本进程仍占口」失败；2) waitHealthy 时 killIfUnhealthy=false 会留下 forceServe 僵尸
         // 3) 僵尸每 10s 被 Supervisor 清一次，日志刷屏，采集/编码器状态也被搅乱 → 有控制无画面
@@ -23,6 +26,7 @@ enum ProcessWatchdog {
             // 给内核一点时间释放 11019，否则新 Helper bind 失败
             usleep(400_000)
         }
+        guard !ServeIntent.userStoppedBefore else { return false }
         let ok = HelperLauncher.spawnReplacementHelper(waitHealthy: waitHealthy)
         if !waitHealthy, delayMs > 0 { usleep(delayMs * 1000) }
         if ok {

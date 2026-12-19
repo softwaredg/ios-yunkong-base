@@ -18,7 +18,7 @@ if getuid() == 0 {
     AppRunLog.shared.append(
         "Helper mobile 入口 → UIKit forceServe=\(ProcessRole.forceServe ? 1 : 0) home=\(ProcessRole.dataHomePath ?? "?")"
     )
-    let shouldListen = ProcessRole.forceServe || ServeIntent.shouldServe || UpdateMarker.exists
+    let shouldListen = ServeIntent.shouldServe || UpdateMarker.exists
     if shouldListen {
         HelperSupervisor.shared.start()
         // 必须在 UIApplicationMain 之前同步听口：日志里从未出现「Helper 进程启动」= delegate 没跑到

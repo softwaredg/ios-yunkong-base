@@ -35,66 +35,68 @@ final class HelperSupervisor {
             parent, UpdateMarker.exists ? 1 : 0, ProcessRole.expectVersion
         )
         while true {
-            let shouldArm = UpdateMarker.exists
-            if shouldArm && !armed {
-                armed = true
-                pullWindows = 0
-                NSLog("[HelperSupervisor] marker → post-update (silent helper)")
-            } else if !shouldArm && armed {
-                armed = false
-                pullWindows = 0
-                NSLog("[HelperSupervisor] marker cleared → disarm")
-            }
-            let parentGone = parent > 1 && kill(parent, 0) != 0
-            if armed && (parentGone || parent <= 1) {
-                let expect = ProcessRole.expectVersion
-                pullWindows += 1
-                NSLog("[HelperSupervisor] silent helper window=%d expect=%@", pullWindows, expect)
-                AppRunLog.shared.append("Supervisor 静默装后拉起 window=\(pullWindows) expect=\(expect)")
-                usleep(updateInitialDelayUs)
-                guard UpdateMarker.exists else {
+            autoreleasepool {
+                let shouldArm = UpdateMarker.exists
+                if shouldArm && !armed {
+                    armed = true
+                    pullWindows = 0
+                    NSLog("[HelperSupervisor] marker → post-update (silent helper)")
+                } else if !shouldArm && armed {
                     armed = false
                     pullWindows = 0
-                    continue
+                    NSLog("[HelperSupervisor] marker cleared → disarm")
                 }
-                let ok = pullHelperSilentUntilReady(expectVersion: expect)
-                if ok || pullWindows >= maxPullWindows {
-                    NSLog(
-                        "[HelperSupervisor] silent done ok=%d windows=%d selfServe=%d",
-                        ok ? 1 : 0, pullWindows, BaseRuntime.shared.isRunning ? 1 : 0
-                    )
-                    if ok {
-                        UpdateMarker.clear()
+                let parentGone = parent > 1 && kill(parent, 0) != 0
+                if armed && (parentGone || parent <= 1) {
+                    let expect = ProcessRole.expectVersion
+                    pullWindows += 1
+                    NSLog("[HelperSupervisor] silent helper window=%d expect=%@", pullWindows, expect)
+                    AppRunLog.shared.append("Supervisor 静默装后拉起 window=\(pullWindows) expect=\(expect)")
+                    usleep(updateInitialDelayUs)
+                    guard UpdateMarker.exists else {
                         armed = false
-                        goHomeAfterUpdate()
-                        // 仅在已把听口交给新 Helper 时退出本进程；自己仍服役则留下
-                        if !BaseRuntime.shared.isRunning {
-                            AppRunLog.shared.append("Supervisor 静默装后完成 · 本进程退出让新 Helper 服役")
-                            usleep(300_000)
-                            exit(0)
-                        }
-                        AppRunLog.shared.append("Supervisor 静默装后完成 · 本 Helper 继续服役")
-                    } else {
-                        // 窗口耗尽：清标记防死循环，但必须保住 11019
-                        ensureListeningAfterFailedHandoff()
-                        UpdateMarker.clear()
-                        armed = false
-                        AppRunLog.shared.append("装后交班未达预期，已尝试保听口")
+                        pullWindows = 0
+                        return
                     }
-                } else {
-                    NSLog("[HelperSupervisor] silent window failed, will retry")
-                    usleep(retryUs)
+                    let ok = pullHelperSilentUntilReady(expectVersion: expect)
+                    if ok || pullWindows >= maxPullWindows {
+                        NSLog(
+                            "[HelperSupervisor] silent done ok=%d windows=%d selfServe=%d",
+                            ok ? 1 : 0, pullWindows, BaseRuntime.shared.isRunning ? 1 : 0
+                        )
+                        if ok {
+                            UpdateMarker.clear()
+                            armed = false
+                            goHomeAfterUpdate()
+                            // 仅在已把听口交给新 Helper 时退出本进程；自己仍服役则留下
+                            if !BaseRuntime.shared.isRunning {
+                                AppRunLog.shared.append("Supervisor 静默装后完成 · 本进程退出让新 Helper 服役")
+                                usleep(300_000)
+                                exit(0)
+                            }
+                            AppRunLog.shared.append("Supervisor 静默装后完成 · 本 Helper 继续服役")
+                        } else {
+                            // 窗口耗尽：清标记防死循环，但必须保住 11019
+                            ensureListeningAfterFailedHandoff()
+                            UpdateMarker.clear()
+                            armed = false
+                            AppRunLog.shared.append("装后交班未达预期，已尝试保听口")
+                        }
+                    } else {
+                        NSLog("[HelperSupervisor] silent window failed, will retry")
+                        usleep(retryUs)
+                    }
+                    return
                 }
-                continue
-            }
 
-            // 日常：勿拉主 UI。无装后标记时 5s 一拍（少碰文件/枚举）；有标记仍 0.5s
-            cullTicks += 1
-            if BaseRuntime.shared.isRunning, cullTicks >= (shouldArm ? 600 : 60) {
-                cullTicks = 0
-                HelperLauncher.cullSiblingHelpers()
+                // 日常：勿拉主 UI。无装后标记时 5s 一拍（少碰文件/枚举）；有标记仍 0.5s
+                cullTicks += 1
+                if BaseRuntime.shared.isRunning, cullTicks >= (shouldArm ? 600 : 60) {
+                    cullTicks = 0
+                    HelperLauncher.cullSiblingHelpers()
+                }
+                usleep(shouldArm ? 500_000 : 5_000_000)
             }
-            usleep(shouldArm ? 500_000 : 5_000_000)
         }
     }
 

@@ -39,7 +39,8 @@ final class H264Encoder {
         self.bitrateBps = max(400_000, bitrateBps)
         self.frameRate = max(5, min(60, frameRate))
         self.queue = DispatchQueue(
-            label: "cn.local.phonebase.local.encoder.\(width)x\(height).\(UUID().uuidString.prefix(6))"
+            label: "cn.local.phonebase.local.encoder.\(width)x\(height).\(UUID().uuidString.prefix(6))",
+            autoreleaseFrequency: .workItem
         )
     }
 

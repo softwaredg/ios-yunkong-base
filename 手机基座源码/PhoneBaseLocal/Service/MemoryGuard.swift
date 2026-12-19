@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 
 /// 对齐样板 2.3 `sampleMemoryAndProtect`：trim 一次 + 单硬阈状态机，不刷 soft 日志。
 final class MemoryGuard {
@@ -21,11 +22,26 @@ final class MemoryGuard {
         set { memoryLimitBytes = newValue }
     }
 
-    private(set) var automatic = true
+    private let lock = NSRecursiveLock()
+    private var enabled = true
+    var automatic: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return enabled
+    }
+    private var holdUntil: TimeInterval = 0
+    private var nextInterval = 5
+    private var peakBytes: UInt64 = 0
+    private var hadHeadroomReading = false
+    private var lastTrimAt: TimeInterval = -.infinity
+    private var uptimeNow: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private(set) var overLimitSince: TimeInterval?
     private(set) var restartCount = 0
     private(set) var historyMillis: [Int] = []
-    private(set) var trimmedForPressure = false
+    private var trimmed = false
+    var trimmedForPressure: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return trimmed
+    }
     /// normal | observing | waiting-idle | cooldown | rate-limited | restarting | disabled
     private(set) var state = "normal"
     private var lastRestartAt: Date?
@@ -42,10 +58,12 @@ final class MemoryGuard {
     var onOverLimit: ((UInt64) -> Void)?
     /// 压力 trim：只回调一次直到回滞清除
     var onTrim: ((UInt64) -> Void)?
+    var onLowHeadroom: (() -> Void)?
     var onRecovered: (() -> Void)?
     private let vetoBytes: UInt64 = 800 * 1024 * 1024
 
     var status: [String: Any] {
+        lock.lock(); defer { lock.unlock() }
         let fp = Self.physFootprint()
         let sustained: Double
         if let since = overLimitSince {
@@ -69,6 +87,9 @@ final class MemoryGuard {
             "limitBytes": memoryLimitBytes,
             "footprintBytes": fp,
             "currentBytes": fp,
+            "peakFootprintBytes": max(fp, peakBytes),
+            "availableBytes": os_proc_available_memory(),
+            "sampleIntervalSeconds": nextInterval,
             "overLimitSince": overLimitSince as Any,
             "sustainedSeconds": sustained,
             "cooldownSeconds": cooldownSec,
@@ -82,7 +103,8 @@ final class MemoryGuard {
     }
 
     func setEnabled(_ on: Bool) {
-        automatic = on
+        lock.lock(); defer { lock.unlock() }
+        enabled = on
         if !on {
             overLimitSince = nil
             trimArmedSince = nil
@@ -94,29 +116,42 @@ final class MemoryGuard {
     }
 
     func start() {
-        automatic = UserDefaults.standard.object(forKey: "local.memoryGuard.automatic") as? Bool ?? true
+        lock.lock(); defer { lock.unlock() }
+        guard timer == nil else { return }
+        enabled = UserDefaults.standard.object(forKey: "local.memoryGuard.automatic") as? Bool ?? true
         restartCount = UserDefaults.standard.integer(forKey: "local.memoryGuard.restartCount")
-        trimmedForPressure =
+        trimmed =
             UserDefaults.standard.bool(forKey: "local.memoryGuard.trimmedForPressure")
+        if let saved = UserDefaults.standard.object(forKey: "local.memoryGuard.lastRestart") as? Date,
+           Date().timeIntervalSince(saved) >= 0, Date().timeIntervalSince(saved) < cooldownSec {
+            lastRestartAt = saved
+        }
+        if trimmed { holdUntil = max(holdUntil, uptimeNow + 60) }
         if !automatic { state = "disabled" }
-        if timer != nil { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
-        // 5s→30s：高频 task_info/状态机对 idle footprint 无益
-        t.schedule(deadline: .now() + 30, repeating: 30)
-        t.setEventHandler { [weak self] in self?.tick() }
-        t.resume()
         timer = t
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.schedule(deadline: .now() + 1)
+        t.resume()
         _ = Self.selfCheckLogic()
     }
 
     func stop() {
+        lock.lock(); defer { lock.unlock() }
         timer?.cancel()
         timer = nil
         overLimitSince = nil
         trimArmedSince = nil
     }
 
+    var canDeferForInput: Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let since = overLimitSince else { return false }
+        return Date().timeIntervalSince1970 - since < 20
+    }
+
     func noteRestart(reason: String) {
+        lock.lock(); defer { lock.unlock() }
         let now = Date()
         if let last = lastRestartAt {
             let ms = Int(now.timeIntervalSince(last) * 1000)
@@ -124,6 +159,7 @@ final class MemoryGuard {
             if historyMillis.count > 3 { historyMillis = Array(historyMillis.prefix(3)) }
         }
         lastRestartAt = now
+        UserDefaults.standard.set(now, forKey: "local.memoryGuard.lastRestart")
         restartCount += 1
         overLimitSince = nil
         trimArmedSince = nil
@@ -138,7 +174,15 @@ final class MemoryGuard {
         NSLog("[MemoryGuard] restart reason=%@ count=%d", reason, restartCount)
     }
 
+    func finishHandoff() {
+        lock.lock(); defer { lock.unlock() }
+        restartScheduled = false
+        overLimitPosted = false
+        state = "normal"
+    }
+
     func markWaitingIdle() {
+        lock.lock(); defer { lock.unlock() }
         restartScheduled = false
         overLimitPosted = false
         state = "waiting-idle"
@@ -146,13 +190,16 @@ final class MemoryGuard {
     }
 
     func markRestarting() {
+        lock.lock(); defer { lock.unlock() }
         restartScheduled = true
         overLimitPosted = true
         state = "restarting"
     }
 
     func setTrimmedForPressure(_ on: Bool, persistNow: Bool = true) {
-        trimmedForPressure = on
+        lock.lock(); defer { lock.unlock() }
+        if on { holdUntil = max(holdUntil, uptimeNow + 60) }
+        trimmed = on
         if persistNow {
             UserDefaults.standard.set(on, forKey: "local.memoryGuard.trimmedForPressure")
         }
@@ -164,26 +211,50 @@ final class MemoryGuard {
         UserDefaults.standard.set(trimmedForPressure, forKey: "local.memoryGuard.trimmedForPressure")
     }
 
+    // 系统压力可能先于固定阈值到达。降档后至少稳定一分钟再恢复。
+    func notePressure(critical: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard timer != nil, automatic else { return }
+        holdUntil = max(holdUntil, uptimeNow + (critical ? 120 : 60))
+        nextInterval = 1
+        timer?.schedule(deadline: .now() + 1)
+    }
+
     private func tick() {
+        lock.lock(); defer { lock.unlock() }
+        guard timer != nil else { return }
+        nextInterval = 5
+        defer { timer?.schedule(deadline: .now() + .seconds(nextInterval)) }
         guard automatic else {
             state = "disabled"
             return
         }
         let cur = Self.physFootprint()
         guard cur > 0 else { return }
+        peakBytes = max(peakBytes, cur)
+        let available = os_proc_available_memory()
+        // Helper 可能始终返回 0。只有曾读到正值时才将后续 0 视为额度耗尽。
+        if available > 0 { hadHeadroomReading = true }
+        let low = hadHeadroomReading && available < 64 * 1024 * 1024
+        let uptime = uptimeNow
+        if low { holdUntil = max(holdUntil, uptime + 60) }
+        if cur >= clearTrimBelowBytes || uptime < holdUntil { nextInterval = 1 }
+        if low && !trimmed && uptime - lastTrimAt >= 5 {
+            lastTrimAt = uptime
+            onLowHeadroom?()
+        }
         let now = Date().timeIntervalSince1970
 
         // 回滞以下：清 trim
         if cur < clearTrimBelowBytes {
             overLimitSince = nil
             trimArmedSince = nil
+            if uptime < holdUntil { return }
             if trimmedForPressure {
-                trimmedForPressure = false
+                trimmed = false
                 persist()
                 state = "normal"
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    self?.onRecovered?()
-                }
+                onRecovered?()
             } else if state != "cooldown" && state != "rate-limited" {
                 state = "normal"
             } else if let last = lastRestartAt, Date().timeIntervalSince(last) >= cooldownSec {
@@ -197,9 +268,9 @@ final class MemoryGuard {
             if overLimitSince == nil { overLimitSince = now }
             state = state == "waiting-idle" ? "waiting-idle" : "observing"
             let extreme = cur >= vetoBytes || cur >= memoryLimitBytes &* 2
-            let grace = extreme ? 0.5 : overLimitGraceSec
-            guard let since = overLimitSince, now - since >= grace else { return }
-            if !extreme, let last = lastRestartAt, Date().timeIntervalSince(last) < cooldownSec {
+            let grace = overLimitGraceSec
+            guard extreme || now - (overLimitSince ?? now) >= grace else { return }
+            if let last = lastRestartAt, Date().timeIntervalSince(last) < (extreme ? 5 : cooldownSec) {
                 state = "rate-limited"
                 return
             }
@@ -208,14 +279,9 @@ final class MemoryGuard {
             overLimitPosted = true
             // 不清 overLimitSince：waiting-idle 时可再入；noteRestart / 降回时再清
             // 勿上主线程：拆池 / softRestart 很重，会把 tipa 按钮卡死
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self else { return }
-                self.onOverLimit?(cur)
-                // hardExit 会 markRestarting；未硬退则放开，允许后续 tick 再决策
-                if !self.restartScheduled {
-                    self.overLimitPosted = false
-                }
-            }
+            // 回调只向 memWorkQueue 投递，避免并发读写重启状态。
+            onOverLimit?(cur)
+            overLimitPosted = false
             return
         }
 
@@ -229,9 +295,7 @@ final class MemoryGuard {
             guard let since = trimArmedSince, now - since >= trimGraceSec else { return }
             trimArmedSince = nil
             // 先回收并复测。只有实际降质后才持久化标记。
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                self?.onTrim?(cur)
-            }
+            onTrim?(cur)
             return
         }
 

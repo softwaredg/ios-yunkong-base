@@ -112,14 +112,15 @@ final class ServiceGateway {
     }
 
     @discardableResult
-    func start(automatic: Bool = false, initial: Bool = false) -> Bool {
+    func start(automatic: Bool = false, initial: Bool = false, recoverLocal: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !stopping else { return false }
         if automatic {
+            guard !ServeIntent.handingOff, !ServeIntent.userStoppedBefore else { return false }
             guard !userStopped, ServeIntent.shouldServe || (initial && !ServeIntent.userStoppedBefore) else { return false }
             // 已在本进程投屏时，不因一次探活超时拆掉现有连接。
-            if BaseRuntime.shared.isRunning { return true }
+            if BaseRuntime.shared.isRunning && !recoverLocal { return true }
         }
         if startInFlight { return true }
         userStopped = false
@@ -132,7 +133,10 @@ final class ServiceGateway {
         }
         operations.async { [weak self] in
             guard let self else { return }
-            _ = self.startBlocking(epoch: myEpoch)
+            // 多次探活失败后的本机恢复必须再确认，避免重启已自行恢复的服务。
+            if !recoverLocal || !HelperLauncher.tipaHealthy(expectVersion: "") {
+                _ = self.startBlocking(epoch: myEpoch)
+            }
             self.lock.lock()
             self.startInFlight = false
             self.lock.unlock()
@@ -143,7 +147,7 @@ final class ServiceGateway {
 
     @discardableResult
     private func startBlocking(epoch myEpoch: UInt64) -> Bool {
-        if isStale(myEpoch) { return false }
+        if isStale(myEpoch) || ServeIntent.handingOff { return false }
 
         // 主进程让出口，交给 Helper 常驻听 11019
         if BaseRuntime.shared.isRunning {

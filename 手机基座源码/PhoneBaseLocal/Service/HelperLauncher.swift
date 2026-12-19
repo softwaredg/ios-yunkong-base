@@ -76,40 +76,8 @@ enum HelperLauncher {
         let healthyExpect = expect == "pending" ? "" : expect
         // 必须是 Helper 进程在听，且主进程未占口
         if !BaseRuntime.shared.isRunning, isHelperAlive(), tipaHealthy(expectVersion: healthyExpect) {
-            // 多只 Helper 并行时旧 Supervisor 仍会「拉回界面」；只留一只
-            let siblings = PortOccupancy.listProcessNames().filter {
-                $0.pid != getpid() && isHelperName($0.name)
-            }
-            if siblings.count > 1 {
-                // 先杀最新（常是抢绑失败的僵尸）；听口挂了再整批重拉
-                var rest = siblings.sorted { $0.pid > $1.pid }
-                var culled = 0
-                while rest.count > 1 {
-                    let victim = rest.removeFirst()
-                    kill(victim.pid, SIGTERM)
-                    usleep(50_000)
-                    kill(victim.pid, SIGKILL)
-                    culled += 1
-                    usleep(100_000)
-                    if !tipaHealthy(expectVersion: healthyExpect) { break }
-                }
-                if tipaHealthy(expectVersion: healthyExpect) {
-                    let keep = rest.first?.pid ?? 0
-                    NSLog("[HelperLauncher] culled %d extras keep=%d", culled, keep)
-                    AppRunLog.shared.append(
-                        "发现 \(siblings.count) 只 Helper，清掉 \(culled) 只多余（保留 pid=\(keep)）"
-                    )
-                    return true
-                }
-                NSLog("[HelperLauncher] %d helpers → listen lost, respawn", siblings.count)
-                AppRunLog.shared.append("发现 \(siblings.count) 只 Helper，听口已断，清掉重拉")
-                terminateHelpers(except: getpid())
-                return spawnHelper(
-                    postUpdate: postUpdate,
-                    expectVersion: expect,
-                    waitHealthy: true
-                )
-            }
+            // 交接期间新旧 Helper 会短暂并存。新 PID 可能正是监听者，
+            // 仅由已经听口的 Helper 自己清理旧实例。
             NSLog("[HelperLauncher] helper already healthy expect=%@", expect)
             return true
         }
@@ -193,6 +161,7 @@ enum HelperLauncher {
     static func cullSiblingHelpers() {
         gate.lock()
         defer { gate.unlock() }
+        guard BaseRuntime.shared.isRunning, !ServeIntent.handingOff, !UpdateMarker.exists else { return }
         let before = PortOccupancy.listProcessNames().filter {
             $0.pid != getpid() && isHelperName($0.name)
         }
@@ -307,6 +276,7 @@ enum HelperLauncher {
         envList.append("\(ProcessRole.parentKey)=\(getpid())")
         // 钉死主容器 HOME（优先 Library 上一级，避免 TrollStore 下 HOME=/var/mobile）
         let containerHome: String = {
+            if ProcessRole.isHelper, let inherited = ProcessRole.dataHomePath { return inherited }
             if let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
                 return lib.deletingLastPathComponent().path
             }
@@ -428,11 +398,13 @@ enum HelperLauncher {
         }
 
         let alive = kill(pid, 0) == 0
-        let finalReason = tipaProbe(expectVersion: probeExpect).reason
+        let finalProbe = tipaProbe(expectVersion: probeExpect)
+        if finalProbe.ok { return true }
+        let finalReason = finalProbe.reason
         AppRunLog.shared.append(
             "Helper 已 spawn，但健康检查超时 expect=\(probeExpect.isEmpty ? "any" : probeExpect) alive=\(alive ? 1 : 0) kill=\(killIfUnhealthy ? 1 : 0) wallSec=\(Int(timeout)) reason=\(finalReason)"
         )
-        // 硬退移交失败时留给调用方 terminate+主进程续服，避免此处误杀后口空窗
+        // 最后一次确认仍然失败时只清掉这次启动的进程。
         if alive, killIfUnhealthy {
             kill(pid, SIGTERM)
             usleep(50_000)

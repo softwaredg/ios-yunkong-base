@@ -16,8 +16,27 @@ enum ServeIntent {
     private static var url: URL { libraryFile("phonebase-should-serve.flag") }
     private static var stoppedUrl: URL { libraryFile("phonebase-user-stopped.flag") }
 
+    // 替身启动时端口会短暂空闲。写入单调时钟，原进程被杀后标记也能自行过期。
+    private static var handoffURL: URL { libraryFile("phonebase-handoff.flag") }
+
+    static var handingOff: Bool {
+        guard let text = try? String(contentsOf: handoffURL, encoding: .utf8),
+              let started = Double(text) else { return false }
+        let age = ProcessInfo.processInfo.systemUptime - started
+        return age >= 0 && age < 15
+    }
+
+    static func setHandoff(_ active: Bool) {
+        if active {
+            try? String(ProcessInfo.processInfo.systemUptime).write(to: handoffURL, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(at: handoffURL)
+        }
+    }
+
     static var shouldServe: Bool {
         // 主进程 spawn 时带 FORCE_SERVE：Helper 不得因 flag 路径不一致而跳过听口
+        if userStoppedBefore { return false }
         if ProcessRole.forceServe { return true }
         return FileManager.default.fileExists(atPath: url.path)
     }

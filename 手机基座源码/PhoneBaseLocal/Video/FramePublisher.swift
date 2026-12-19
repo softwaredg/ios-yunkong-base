@@ -67,6 +67,7 @@ final class FramePublisher {
 
     private final class Client {
         let session: WebSocketSession
+        let requested: VideoStreamProfile
         var profile: VideoStreamProfile
         /// 对齐官方 _dropUntilKeyframe：发送背压后只等关键帧，期间丢弃 delta
         var congested = false
@@ -79,6 +80,7 @@ final class FramePublisher {
         var healthySinceMs: UInt64 = 0
         init(session: WebSocketSession, profile: VideoStreamProfile) {
             self.session = session
+            self.requested = profile
             self.profile = profile
         }
     }
@@ -142,9 +144,11 @@ final class FramePublisher {
     }
 
     func attach(_ session: WebSocketSession, profile: VideoStreamProfile? = nil) {
-        let p = profile ?? VideoSettingsStore.shared.defaults
+        let requested = profile ?? VideoSettingsStore.shared.defaults
         lock.lock()
-        let client = Client(session: session, profile: p)
+        let client = Client(session: session, profile: requested)
+        let p = requested.limitedForPressure(VideoSettingsStore.shared.isPressureTrimmed)
+        client.profile = p
         if clients.isEmpty {
             audienceEpoch &+= 1
             lastInput = 0
@@ -228,73 +232,76 @@ final class FramePublisher {
     }
 
     private func drainEncode() {
-        while true {
-            lock.lock()
-            guard let pending = pendingEncode else {
-                encodeScheduled = false
-                lock.unlock()
-                return
-            }
-            pendingEncode = nil
-            frameSerial += 1
-            let serial = frameSerial
-            noteInputFrameLocked()
-            let active = Dictionary(grouping: clients, by: { $0.profile.key })
-            var work: [Lane] = []
-            var toStart: [Lane] = []
-            for (key, group) in active {
-                let existed = lanes[key] != nil
-                guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
-                if !existed { toStart.append(lane) }
-                let fps = max(5, lane.profile.frameRate)
-                let period = 1.0 / Double(fps)
-                let now = CFAbsoluteTimeGetCurrent()
-                if lane.lastCreditAt == 0 { lane.lastCreditAt = now }
-                lane.emitCredit += now - lane.lastCreditAt
-                lane.lastCreditAt = now
-                // 暂停后别一次补太多
-                if lane.emitCredit > period * 2 { lane.emitCredit = period * 2 }
-                if lane.emitCredit >= period {
-                    lane.emitCredit -= period
-                    lane.lastEmitSerial = serial
-                    work.append(lane)
-                }
-            }
-            // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
-            var toPark: [Lane] = []
-            if work.contains(where: { !$0.profile.isWall }) {
-                toPark = lanes.values.filter { $0.profile.isWall && $0.started }
-                work = work.filter { !$0.profile.isWall }
-            } else {
-                // 仅墙：仍优先稳定出帧顺序
-                work.sort { $0.profile.key < $1.profile.key }
-            }
+        while autoreleasepool(invoking: { self.drainOneFrame() }) {}
+    }
+
+    private func drainOneFrame() -> Bool {
+        lock.lock()
+        guard let pending = pendingEncode else {
+            encodeScheduled = false
             lock.unlock()
-
-            // start 必须在 unlock 之后，否则 VT 回调抢锁死锁 → /api/info 永久卡住
-            toPark.forEach { $0.parkEncoder() }
-            toStart.forEach { $0.startIfNeeded() }
-            work.forEach { $0.startIfNeeded() }
-
-            let buffer = pending.0
-            let presentationTime = pending.1
-            for lane in work {
-                let buf: CVPixelBuffer
-                if CVPixelBufferGetWidth(buffer) == lane.encodeW,
-                   CVPixelBufferGetHeight(buffer) == lane.encodeH
-                {
-                    buf = buffer
-                } else if let scaled = PixelBufferScaler.scale(buffer, width: lane.encodeW, height: lane.encodeH) {
-                    buf = scaled
-                } else {
-                    continue
-                }
-                lock.lock()
-                lane.lastSubmit = ProcessInfo.processInfo.systemUptime
-                lock.unlock()
-                lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
+            return false
+        }
+        pendingEncode = nil
+        frameSerial += 1
+        let serial = frameSerial
+        noteInputFrameLocked()
+        let active = Dictionary(grouping: clients, by: { $0.profile.key })
+        var work: [Lane] = []
+        var toStart: [Lane] = []
+        for (key, group) in active {
+            let existed = lanes[key] != nil
+            guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
+            if !existed { toStart.append(lane) }
+            let fps = max(5, lane.profile.frameRate)
+            let period = 1.0 / Double(fps)
+            let now = CFAbsoluteTimeGetCurrent()
+            if lane.lastCreditAt == 0 { lane.lastCreditAt = now }
+            lane.emitCredit += now - lane.lastCreditAt
+            lane.lastCreditAt = now
+            // 暂停后别一次补太多
+            if lane.emitCredit > period * 2 { lane.emitCredit = period * 2 }
+            if lane.emitCredit >= period {
+                lane.emitCredit -= period
+                lane.lastEmitSerial = serial
+                work.append(lane)
             }
         }
+        // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
+        var toPark: [Lane] = []
+        if work.contains(where: { !$0.profile.isWall }) {
+            toPark = lanes.values.filter { $0.profile.isWall && $0.started }
+            work = work.filter { !$0.profile.isWall }
+        } else {
+            // 仅墙：仍优先稳定出帧顺序
+            work.sort { $0.profile.key < $1.profile.key }
+        }
+        lock.unlock()
+
+        // start 必须在 unlock 之后，否则 VT 回调抢锁死锁 → /api/info 永久卡住
+        toPark.forEach { $0.parkEncoder() }
+        toStart.forEach { $0.startIfNeeded() }
+        work.forEach { $0.startIfNeeded() }
+
+        let buffer = pending.0
+        let presentationTime = pending.1
+        for lane in work {
+            let buf: CVPixelBuffer
+            if CVPixelBufferGetWidth(buffer) == lane.encodeW,
+               CVPixelBufferGetHeight(buffer) == lane.encodeH
+            {
+                buf = buffer
+            } else if let scaled = PixelBufferScaler.scale(buffer, width: lane.encodeW, height: lane.encodeH) {
+                buf = scaled
+            } else {
+                continue
+            }
+            lock.lock()
+            lane.lastSubmit = ProcessInfo.processInfo.systemUptime
+            lock.unlock()
+            lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
+        }
+        return true
     }
 
     private func noteInputFrameLocked() {
@@ -473,12 +480,11 @@ final class FramePublisher {
         let d = VideoSettingsStore.shared.defaults
         lock.lock()
         var needRecycle = false
-        for c in clients where !c.profile.isWall {
-            if c.profile.key != d.key { needRecycle = true }
-            c.profile = d
-        }
-        for lane in lanes.values where !lane.profile.isWall {
-            if lane.profile.key != d.key { needRecycle = true }
+        let pressure = VideoSettingsStore.shared.isPressureTrimmed
+        for c in clients {
+            let next = c.requested.isWall ? c.requested.limitedForPressure(pressure) : d.limitedForPressure(pressure)
+            if c.profile.key != next.key { needRecycle = true }
+            c.profile = next
         }
         lock.unlock()
         // 参数未变则不重建编码器（避免画质风暴）
@@ -642,6 +648,9 @@ enum PixelBufferScaler {
     /// 按尺寸复用池，避免每帧 CVPixelBufferCreate 顶高 phys_footprint
     private static var pools: [Int64: CVPixelBufferPool] = [:]
 
+    // 重连、切换分辨率时不长期保留每种尺寸的 IOSurface。
+    private static var recentSizes: [Int64] = []
+
     static func scale(_ src: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
         let w = max(2, width - (width % 2))
         let h = max(2, height - (height % 2))
@@ -660,8 +669,12 @@ enum PixelBufferScaler {
     /// 空闲停采时丢掉缩放池。不重建 CIContext（每分钟 new Metal 上下文会顶 footprint）。
     static func releasePools() {
         lock.lock()
+        guard !pools.isEmpty else { lock.unlock(); return }
         pools.removeAll(keepingCapacity: false)
+        recentSizes.removeAll()
+        let context = ci
         lock.unlock()
+        context.clearCaches()
     }
 
     private static func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
@@ -685,6 +698,11 @@ enum PixelBufferScaler {
                 pools[key] = created
                 pool = created
             }
+        }
+        if pool != nil {
+            recentSizes.removeAll { $0 == key }
+            recentSizes.append(key)
+            if recentSizes.count > 3 { pools.removeValue(forKey: recentSizes.removeFirst()) }
         }
         let use = pool
         lock.unlock()

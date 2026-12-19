@@ -27,15 +27,14 @@ final class HelperAppDelegate: UIResponder, UIApplicationDelegate {
         AppRunLog.shared.append(
             "Helper UIKit 起来 uid=\(getuid()) running=\(BaseRuntime.shared.isRunning ? 1 : 0) marker=\(UpdateMarker.exists ? 1 : 0)"
         )
-        // 旧 tipa 更新后常留僵尸 Helper（仍「拉回界面」）；先清兄弟再开 Supervisor
-        HelperLauncher.cullSiblingHelpers()
+        // 启动时旧 Helper 还在等待本进程探活，交给 Supervisor 在稳定运行后清理。
         HelperSupervisor.shared.start()
         // main.swift 已预开服成功则只挂 KeepAlive
         if BaseRuntime.shared.isRunning {
             AppRunLog.shared.append("Helper 服务已在听（预开服）")
             return true
         }
-        if !ServeIntent.shouldServe, !UpdateMarker.exists, !ProcessRole.forceServe {
+        if !ServeIntent.shouldServe, !UpdateMarker.exists {
             AppRunLog.shared.append("Helper UIKit · 应开服=0，跳过听口")
             AppRunLog.shared.flush()
             return true

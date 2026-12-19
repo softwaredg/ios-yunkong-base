@@ -170,8 +170,12 @@ final class BaseRuntime {
         MemoryGuard.shared.onOverLimit = { [weak self] _ in
             self?.memWorkQueue.async { self?.beginRecovery(hard: true) }
         }
+        MemoryGuard.shared.onLowHeadroom = { [weak self] in
+            self?.memWorkQueue.async { self?.respondToPressure(critical: false) }
+        }
         MemoryGuard.shared.onRecovered = { [weak self] in
             self?.memWorkQueue.async {
+                guard self?.isRunning == true, !MemoryGuard.shared.trimmedForPressure else { return }
                 VideoSettingsStore.shared.setPressureTrimmed(false)
                 self?.syncCaptureRateFromSettings()
                 self?.publisher.applyDefaultsFromSettings()
@@ -224,7 +228,7 @@ final class BaseRuntime {
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: memWorkQueue)
         pressure.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
-            self.trimCaches(reason: "system-pressure")
+            self.respondToPressure(critical: self.pressureSource?.data.contains(.critical) == true)
         }
         pressureSource = pressure
         pressure.resume()
@@ -295,7 +299,30 @@ final class BaseRuntime {
         }
     }
 
-    /// 压力通知只清缓存。投屏时保留采集、编码和待发送关键帧。
+    private var lastReliefAt: TimeInterval = -.infinity
+    private var lastCriticalAt: TimeInterval = -.infinity
+
+    // 只在 memWorkQueue 运行。连续通知延长降档，但不连续重建编码器。
+    private func respondToPressure(critical: Bool) {
+        guard isRunning else { return }
+        let guardrail = MemoryGuard.shared
+        guardrail.notePressure(critical: critical)
+        let now = ProcessInfo.processInfo.systemUptime
+        let urgent = critical && now - lastCriticalAt >= 30
+        guard urgent || now - lastReliefAt >= 5 else { return }
+        lastReliefAt = now
+        trimCaches(reason: critical ? "critical" : "low-memory")
+        guard guardrail.automatic else { return }
+        let alreadyTrimmed = trimmedForPressure
+        if !alreadyTrimmed { handleMemoryTrim(bytes: MemoryGuard.physFootprint()) }
+        if urgent {
+            lastCriticalAt = now
+            if alreadyTrimmed && recoveryID == nil {
+                releaseUnusedMemory(reason: "critical")
+            }
+        }
+    }
+
     private func trimCaches(reason: String) {
         let before = MemoryGuard.physFootprint()
         publisher.discardBacklogForPressure()
@@ -396,9 +423,10 @@ final class BaseRuntime {
     }
 
     private func syncCaptureRateFromSettings() {
-        // 采集固定 60Hz；各路编码在 FramePublisher 按 lane.frameRate 对 60 抽帧。
+        // 正常采集 60Hz，压力期间封顶 30Hz；各路编码在 FramePublisher 按 lane.frameRate 对 60 抽帧。
         // 若采集也跟 settings 限到 30，再 stride=60/30，大窗会变成约 15fps（实测 ~12）。
-        capture.setTargetFrameRate(60)
+        let rate = trimmedForPressure ? 30 : 60
+        DispatchQueue.main.async { [weak self] in self?.capture.setTargetFrameRate(rate) }
     }
 
     private var trimmedForPressure: Bool {
@@ -414,6 +442,7 @@ final class BaseRuntime {
     }
 
     private func hardExitForMemory(bytes: UInt64, reason: String) {
+        guard !ServeIntent.userStoppedBefore, !UpdateMarker.exists else { return }
         AppRunLog.shared.append("内存保护重启 · \(reason) · \(bytes) bytes")
         MemoryGuard.shared.markRestarting()
         notify(
@@ -424,20 +453,41 @@ final class BaseRuntime {
         // 必须等 Helper 真正听 11019 再 exit；失败则清掉僵 Helper，主进程续服（勿盲退留空窗）。
         let handed = ProcessWatchdog.spawnDeferredRelaunch(delayMs: 800, waitHealthy: true)
         if handed {
-            AppRunLog.shared.append(
-                "硬重启移交成功 · Helper 已听 11019 · 主进程退出 reason=\(reason) footprint=\(bytes)"
-            )
+            // 主 UI 已卸载采集和编码，若内存已回落则留下看门狗。
+            if !ProcessRole.isHelper, ServeIntent.shouldServe, !ServeIntent.userStoppedBefore {
+                PixelBufferScaler.releasePools()
+                malloc_zone_pressure_relief(nil, 0)
+                let remaining = MemoryGuard.physFootprint()
+                if remaining > 0, remaining < MemoryGuard.shared.clearTrimBelowBytes {
+                    MemoryGuard.shared.finishHandoff()
+                    BackgroundKeepAlive.shared.start()
+                    ServiceWatchdog.shared.start()
+                    AppRunLog.shared.append("内存移交成功 · 保留主界面守护 footprint=\(remaining)")
+                    return
+                }
+            }
+            AppRunLog.shared.append("内存移交成功 · 旧进程退出 reason=\(reason)")
             AppRunLog.shared.flush()
             exit(0)
         }
+        guard !ServeIntent.userStoppedBefore, !UpdateMarker.exists else {
+            MemoryGuard.shared.markWaitingIdle()
+            return
+        }
         let tipaOk = HelperLauncher.tipaHealthy(expectVersion: "")
+        if tipaOk {
+            MemoryGuard.shared.finishHandoff()
+            if ProcessRole.isHelper { exit(0) }
+            BackgroundKeepAlive.shared.start()
+            return
+        }
         AppRunLog.shared.append(
             "硬重启移交失败 · 主进程软恢复续服 reason=\(reason) footprint=\(bytes) tipaHealthy=\(tipaOk ? 1 : 0)"
         )
         AppRunLog.shared.flush()
-        HelperLauncher.terminateHelper()
-        usleep(200_000)
+        // spawnReplacementHelper 已清理失败的子进程，不能误停同时恢复的服务。
         MemoryGuard.shared.markWaitingIdle()
+        guard !ServeIntent.userStoppedBefore else { return }
         // 硬交班失败才软续服保活（不指望它清内存）
         if isRunning {
             _ = softRestart(reason: "memory-guard-hard-fallback", note: false)
@@ -492,7 +542,8 @@ final class BaseRuntime {
             // 只有通过硬阈持续时间和冷却检查的回调可以升级。
             guard hard else { return }
             if after < MemoryGuard.shared.memoryLimitBytes { return }
-            if self.injector.controlInputPending {
+            if self.injector.controlInputPending, stage == .buffers,
+               MemoryGuard.shared.canDeferForInput {
                 MemoryGuard.shared.markWaitingIdle()
                 return
             }
@@ -635,10 +686,9 @@ final class BaseRuntime {
                     return jsonOK(["action": "restart", "mode": "hard", "handedOff": true])
                 }
                 AppRunLog.shared.append("control-hard：Helper 未就绪，改为软重启")
-                HelperLauncher.terminateHelper()
-                usleep(200_000)
                 MemoryGuard.shared.markWaitingIdle()
                 memWorkQueue.async { [weak self] in
+                    guard !ServeIntent.userStoppedBefore, !HelperLauncher.tipaHealthy(expectVersion: "") else { return }
                     _ = self?.softRestart(reason: "control-hard-fallback")
                 }
                 return jsonOK(["action": "restart", "mode": "soft", "handedOff": false])
@@ -690,7 +740,6 @@ final class BaseRuntime {
         }
         do {
             try startListeners()
-            syncCaptureRateFromSettings()
             diagnostics.reset()
             isRunning = true
             MemoryGuard.shared.start()
@@ -699,6 +748,7 @@ final class BaseRuntime {
             } else if VideoSettingsStore.shared.isPressureTrimmed {
                 MemoryGuard.shared.setTrimmedForPressure(true)
             }
+            syncCaptureRateFromSettings()
             BackgroundKeepAlive.shared.start()
             setStreamingActive(false)
             refreshMemBaseline()
@@ -713,7 +763,6 @@ final class BaseRuntime {
             usleep(200_000)
             do {
                 try startListeners()
-                syncCaptureRateFromSettings()
                 diagnostics.reset()
                 isRunning = true
                 MemoryGuard.shared.start()
@@ -722,6 +771,7 @@ final class BaseRuntime {
                 } else if VideoSettingsStore.shared.isPressureTrimmed {
                     MemoryGuard.shared.setTrimmedForPressure(true)
                 }
+                syncCaptureRateFromSettings()
                 BackgroundKeepAlive.shared.start()
                 setStreamingActive(false)
                 refreshMemBaseline()

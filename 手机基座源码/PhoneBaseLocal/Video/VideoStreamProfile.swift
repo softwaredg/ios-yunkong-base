@@ -24,6 +24,16 @@ struct VideoStreamProfile: Hashable {
 
     var isWall: Bool { profile == "wall" }
 
+    func limitedForPressure(_ active: Bool) -> Self {
+        guard active else { return self }
+        var next = self
+        let edge = isWall ? 384 : 720
+        next.maxDimension = maxDimension == 0 ? edge : min(maxDimension, edge)
+        next.frameRate = min(frameRate, isWall ? 15 : 30)
+        next.bitrateBps = min(bitrateBps, isWall ? 1_500_000 : 3_000_000)
+        return next
+    }
+
     var bitrateMbps: Int { max(1, (bitrateBps + 500_000) / 1_000_000) }
 
     static func from(query: [String: String], defaults: VideoStreamProfile) -> VideoStreamProfile {
@@ -251,16 +261,7 @@ final class VideoSettingsStore {
     }
 
     private func effectiveProfileLocked() -> VideoStreamProfile {
-        var base = _defaults
-        if pressureTrimmed {
-            let dim = base.maxDimension == 0 ? 720 : min(base.maxDimension, 720)
-            base = VideoStreamProfile(
-                profile: "foreground",
-                maxDimension: dim,
-                frameRate: min(base.frameRate, 30),
-                bitrateBps: min(base.bitrateBps, 3_000_000)
-            )
-        }
+        let base = _defaults.limitedForPressure(pressureTrimmed)
         // 大窗不乘 networkBitratePermille：PC hub 已对浏览器背压丢帧。
         // 再压会把目标码率长期卡在约 0.64×（如 3Mbps→1.92Mbps）。
         // 墙流 ABR 仍在 FramePublisher.applyEffectiveBitrateToLanesLocked 里 ×permille。
