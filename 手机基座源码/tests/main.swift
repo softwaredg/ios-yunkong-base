@@ -56,3 +56,23 @@ for i in 0..<300 {
     }
 }
 print("Service intent, pressure profiles and 300 socket cycles passed")
+var schedule = UpdateSchedule()
+precondition(!schedule.begin(now: 0, foreground: true, allowed: false))
+precondition(schedule.begin(now: 0, foreground: false, allowed: true))
+precondition(!schedule.begin(now: 1, foreground: true, allowed: true))
+schedule.finish(.foreground, now: 2)
+precondition(!schedule.begin(now: 3, foreground: false, allowed: true))
+precondition(schedule.begin(now: 3, foreground: true, allowed: true))
+schedule.finish(.retry, now: 4)
+precondition(!schedule.begin(now: 63, foreground: true, allowed: true))
+precondition(schedule.begin(now: 64, foreground: true, allowed: true))
+schedule.finish(.checked, now: 65)
+precondition(!schedule.begin(now: 1864, foreground: true, allowed: true))
+precondition(schedule.begin(now: 1865, foreground: true, allowed: true))
+let url = "https://touping.facaishu.vip/releases/PhoneBase_0.2.146.tipa"
+let digest = String(repeating: "ab", count: 32)
+precondition(UpdateSchedule.accepts(version: "0.2.146", url: url, digest: digest))
+precondition(!UpdateSchedule.accepts(version: "0.2.145", url: url, digest: digest))
+precondition(!UpdateSchedule.accepts(version: "0.2.146", url: url, digest: "abc"))
+precondition(!UpdateSchedule.accepts(version: "0.2.146", url: url + "?test", digest: digest))
+print("Automatic update scheduling and manifest checks passed")

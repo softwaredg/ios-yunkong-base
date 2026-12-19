@@ -28,7 +28,6 @@ final class RootViewController: UIViewController {
     private let deviceCard = BaseChrome.card()
     private let deviceStack = UIStackView()
     private var pendingManifest: TipaSelfUpdate.Manifest?
-    private var didAutoCheckUpdate = false
     private var statusPoll: Timer?
 
     init(gateway: ServiceGateway) {
@@ -153,10 +152,10 @@ final class RootViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         refreshDeviceInfo()
-        if !didAutoCheckUpdate {
-            didAutoCheckUpdate = true
-            checkUpdate(silent: true)
+        AutomaticUpdate.shared.status = { [weak self] text in
+            self?.updateHint.text = text
         }
+        AutomaticUpdate.shared.start()
     }
 
     private func buildLayout() {
@@ -431,6 +430,10 @@ final class RootViewController: UIViewController {
     }
 
     @objc private func onUpdateButton() {
+        guard !AutomaticUpdate.shared.busy else {
+            updateHint.text = "正在自动检查或安装更新，请稍候"
+            return
+        }
         if let m = pendingManifest {
             let guide = TipaInstallGuideViewController(manifest: m)
             guide.modalPresentationStyle = .fullScreen
@@ -438,15 +441,12 @@ final class RootViewController: UIViewController {
             updateHint.text = "正在打开巨魔安装 \(m.version)…"
             return
         }
-        checkUpdate(silent: false)
+        checkUpdate()
     }
 
-    private func checkUpdate(silent: Bool) {
-        if !silent {
-            // 不禁用整页其它按钮；更新键保持可点，避免「半天点不动」体感
-            updateHint.text = "正在检查更新…"
-            AppRunLog.shared.append("开始检查更新")
-        }
+    private func checkUpdate() {
+        updateHint.text = "正在检查更新…"
+        AppRunLog.shared.append("开始检查更新")
         TipaSelfUpdate.check { [weak self] result in
             guard let self else { return }
             switch result {
@@ -464,27 +464,11 @@ final class RootViewController: UIViewController {
                 )
                 var text = "有新版 \(manifest.version)（本机 \(local)）"
                 if !manifest.notes.isEmpty { text += "\n\(manifest.notes)" }
-                if silent {
-                    text += "\n正在自动跳转巨魔安装…"
-                    self.updateHint.text = text
-                    AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)），自动安装")
-                    // ponytail: 仅启动时 silent 一次；用户点「稍后」不会再弹
-                    if self.presentedViewController == nil {
-                        let guide = TipaInstallGuideViewController(manifest: manifest)
-                        guide.modalPresentationStyle = .fullScreen
-                        self.present(guide, animated: true)
-                    }
-                } else {
-                    text += "\n点上方按钮将自动跳转巨魔安装"
-                    self.updateHint.text = text
-                    AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)）")
-                }
+                text += "\n点上方按钮将自动跳转巨魔安装"
+                self.updateHint.text = text
+                AppRunLog.shared.append("发现新版 \(manifest.version)（本机 \(local)）")
             case let .failed(msg):
-                if silent {
-                    self.updateHint.text = "当前版本 \(TipaSelfUpdate.localVersion)\n检查失败：\(msg)"
-                } else {
-                    self.updateHint.text = "检查失败：\(msg)\n可稍后重试"
-                }
+                self.updateHint.text = "检查失败：\(msg)\n可稍后重试"
                 AppRunLog.shared.append("检查更新失败：\(msg)")
             }
         }

@@ -108,7 +108,16 @@ enum HelperLauncher {
             let inBundle = selfPath.hasPrefix(Bundle.main.bundlePath + "/")
             if inBundle {
                 AppRunLog.shared.append("装前 Helper 在包内，改拉缓存副本后退出 expect=\(expect)")
-                _ = ensureRunning(postUpdate: true, expectVersion: expect)
+                let wasServing = BaseRuntime.shared.isRunning
+                if wasServing { BaseRuntime.shared.stop() }
+                guard ensureRunning(postUpdate: true, expectVersion: expect) else {
+                    UpdateMarker.clear()
+                    if wasServing, ServeIntent.shouldServe {
+                        _ = BaseRuntime.shared.start(notifyStatus: true)
+                    }
+                    AppRunLog.shared.append("未能准备安装交接，保留当前服务")
+                    return
+                }
                 // 让出包内文件给巨魔拷贝
                 DispatchQueue.global(qos: .userInitiated).async {
                     usleep(300_000)
@@ -130,6 +139,8 @@ enum HelperLauncher {
         AppRunLog.shared.append("已武装 Helper 装后拉起 expect=\(expect) alive=\(alive ? 1 : 0)")
         // 仅当 Helper 进程也不在时，才回退主进程开服（标记仍保留，装后可能需手动打开）
         if !alive {
+            UpdateMarker.clear()
+            guard ServeIntent.shouldServe else { return }
             AppRunLog.shared.append("Helper 武装失败，恢复主进程开服（装后请手动打开）")
             _ = BaseRuntime.shared.start(notifyStatus: true)
         }

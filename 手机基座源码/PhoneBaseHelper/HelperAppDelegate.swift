@@ -29,6 +29,7 @@ final class HelperAppDelegate: UIResponder, UIApplicationDelegate {
         )
         // 启动时旧 Helper 还在等待本进程探活，交给 Supervisor 在稳定运行后清理。
         HelperSupervisor.shared.start()
+        AutomaticUpdate.shared.start()
         // main.swift 已预开服成功则只挂 KeepAlive
         if BaseRuntime.shared.isRunning {
             AppRunLog.shared.append("Helper 服务已在听（预开服）")
