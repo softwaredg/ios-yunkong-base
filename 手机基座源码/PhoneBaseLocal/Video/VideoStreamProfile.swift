@@ -294,6 +294,36 @@ final class VideoSettingsStore {
     }
 }
 
+// Both the display-link preflight and encoder use this same monotonic clock.
+// Only consumption advances it. Sleeping through unused ticks must never
+// impose a second frame-rate limit or consume credit for a failed capture.
+struct LaneFrameClock {
+    private var last: TimeInterval?
+    private var credit: TimeInterval = 0
+
+    mutating func consume(at now: TimeInterval, fps: Int) -> Bool {
+        let period = 1.0 / Double(max(5, fps))
+        let elapsed = max(0, now - (last ?? now))
+        last = now
+        credit = min(2 * period, credit + elapsed)
+        guard credit >= period else { return false }
+        credit -= period
+        return true
+    }
+
+    func canOmitCapture(at now: TimeInterval, profile: VideoStreamProfile,
+                        protectedUntil: TimeInterval, lastOutput: TimeInterval,
+                        lastDuplicate: TimeInterval, conserving: Bool) -> Bool {
+        guard profile.isWall, let last, now >= last, now >= protectedUntil,
+              lastOutput > 0, now - lastOutput < 1.5 else { return false }
+        // Leave one display tick of headroom for motion. Tighten only after
+        // an exact duplicate, never by lowering the requested output rate.
+        let quiet = lastDuplicate > 0 && now - lastDuplicate < 0.35
+        let lead = conserving && quiet ? 0.006 : 0.018
+        return credit + (now - last) + lead < 1.0 / Double(max(5, profile.frameRate))
+    }
+}
+
 // One instance per wall lane, accessed only on the serial encode queue.
 // Compare every visible byte, including small changes such as a caret or subtitle.
 struct WallIdleFilter {
@@ -319,6 +349,12 @@ struct WallIdleFilter {
         }
         let count = rowBytes * height
         guard let previous = reference, previous.count == count else {
+            if stride == rowBytes {
+                reference = Data(bytes: pixels, count: count)
+                since = now
+                sent = now
+                return false
+            }
             var snapshot = Data(count: count)
             snapshot.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
                 for y in 0..<height {
@@ -332,6 +368,7 @@ struct WallIdleFilter {
             return false
         }
         let same = previous.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Bool in
+            if stride == rowBytes { return memcmp(src.baseAddress!, pixels, count) == 0 }
             for y in 0..<height {
                 if memcmp(src.baseAddress!.advanced(by: y * rowBytes),
                           pixels.advanced(by: y * stride), rowBytes) != 0 { return false }

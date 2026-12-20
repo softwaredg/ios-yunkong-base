@@ -7,7 +7,7 @@ import Darwin
 
 /// 系统级全屏采集（对齐 Direct `PBCapture`）：
 /// `CARenderServerRenderDisplay` + IOSurface CVPixelBufferPool。
-/// 采集保持原节奏，静止检测只在小窗编码前运行。
+/// 保留显示时钟，已确定不会编码的小窗时隙可跳过整屏渲染。
 final class DisplayCapture: NSObject {
     enum Backend: String {
         case direct
@@ -50,6 +50,7 @@ final class DisplayCapture: NSObject {
     private var targetFrameRate: Int = 60
     private var nextDueUs: UInt64 = 0
 
+    var shouldRender: (() -> Bool)?
     var onCaptureFailure: (() -> Void)?
     var onPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
 
@@ -143,6 +144,13 @@ final class DisplayCapture: NSObject {
         let intervalUs = 1_000_000 / fps
         if !forceFrame, nextDueUs > 0, nowUs < nextDueUs {
             pacingSkips += 1
+            return
+        }
+
+        // Preserve PHB1 timing across omitted renders. A forced frame always wins.
+        if !forceFrame, shouldRender?() == false {
+            frameIndex += 1
+            nextDueUs = nowUs &+ intervalUs
             return
         }
 

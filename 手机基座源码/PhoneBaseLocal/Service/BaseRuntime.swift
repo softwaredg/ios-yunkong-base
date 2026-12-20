@@ -52,6 +52,7 @@ final class BaseRuntime {
     private var recoveryID: UUID?
     private let diagnostics = StreamDiagnostics()
     private var videoHealthTimer: DispatchSourceTimer?
+    private var thermalObserver: NSObjectProtocol?
     private var pressureSource: DispatchSourceMemoryPressure?
     private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
     private let memCreepDeltaBytes: UInt64 = 24 * 1024 * 1024
@@ -159,6 +160,7 @@ final class BaseRuntime {
             self?.controlHub.latestFrameTimestampUs = ts
         }
         controlHub.onPointer = { [weak self] in self?.publisher.noteInteraction() }
+        capture.shouldRender = { [weak self] in self?.publisher.shouldRender() ?? true }
         capture.onCaptureFailure = { [weak self] in
             self?.publisher.noteCaptureFailure()
         }
@@ -190,8 +192,16 @@ final class BaseRuntime {
         }
         syncCaptureRateFromSettings()
         startMemMetricsTimer()
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.publisher.samplePowerState() }
+        publisher.samplePowerState()
         startVideoHealthTimer()
         // FBSOrientationObserver 延到真正读朝向时再 bootstrap
+    }
+
+    deinit {
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
     }
 
     /// 长连诊断：clients/lanes/footprint，便于确认泄漏是否收敛
@@ -201,6 +211,7 @@ final class BaseRuntime {
         timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
+            self.publisher.samplePowerState()
             let health = self.publisher.videoHealth
             let action = self.diagnostics.sample(health)
             guard let epoch = health["epoch"] as? Int else { return }
@@ -994,6 +1005,7 @@ final class BaseRuntime {
             "videoHealth": publisher.videoHealth,
             "runtimeStats": diagnostics.snapshot(),
             "captureTiming": capture.captureTiming,
+            "captureSavings": publisher.captureSavings,
             "videoSettings": VideoSettingsStore.shared.status,
             "memoryGuard": MemoryGuard.shared.status,
             "verifiedUpdate": true,

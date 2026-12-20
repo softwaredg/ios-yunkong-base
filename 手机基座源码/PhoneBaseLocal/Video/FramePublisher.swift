@@ -10,6 +10,13 @@ final class FramePublisher {
     private let encodeQueue = DispatchQueue(label: "cn.local.phonebase.publish.encode", qos: .userInteractive)
     private var clients: [Client] = []
     private var lanes: [String: Lane] = [:]
+    // Membership changes far less often than frames arrive. Protected by lock.
+    private var targetsByLane: [String: [Client]] = [:]
+    private var hasFocusClient = false
+    private var conserving = false
+    private var savedRenders = 0
+    private var thermalState = "unknown"
+    private var lowPowerMode = false
     // 使用单调时钟。所有诊断时间戳由 lock 保护。
     private var capturedCount = 0
     private var encodedCount = 0
@@ -62,6 +69,8 @@ final class FramePublisher {
     }
 
     private func refreshSessionSnapLocked() {
+        targetsByLane = Dictionary(grouping: clients, by: { $0.profile.key })
+        hasFocusClient = clients.contains { !$0.profile.isWall }
         snapClients = clients.count
         snapLanes = lanes.count
     }
@@ -121,8 +130,8 @@ final class FramePublisher {
         var lastSubmit: TimeInterval = 0
         var lastEncoded: TimeInterval = 0
         /// 积分限帧：采集落在 (fps, 2·fps) 时，若用「距上次≥1/fps」会欠采样到 ~采集/2（37Hz→~20）
-        var emitCredit: Double = 0
-        var lastCreditAt: CFAbsoluteTime = 0
+        var clock = LaneFrameClock()
+        var lastDuplicate: TimeInterval = 0
         private(set) var started = false
         weak var owner: FramePublisher?
 
@@ -245,6 +254,51 @@ final class FramePublisher {
         copy.forEach { _ = $0.session.sendText(json) }
     }
 
+    // Called from the existing health timer, never from the frame hot path.
+    func samplePowerState() {
+        let process = ProcessInfo.processInfo
+        let state: String
+        switch process.thermalState {
+        case .nominal: state = "nominal"
+        case .fair: state = "fair"
+        case .serious: state = "serious"
+        case .critical: state = "critical"
+        @unknown default: state = "unknown"
+        }
+        let lowPower = process.isLowPowerModeEnabled
+        guard lock.`try`() else { return }
+        thermalState = state
+        lowPowerMode = lowPower
+        conserving = lowPower || state == "serious" || state == "critical"
+        lock.unlock()
+    }
+
+    var captureSavings: [String: Any] {
+        guard lock.`try`() else { return ["busy": true] }
+        defer { lock.unlock() }
+        return ["thermalState": thermalState, "lowPowerMode": lowPowerMode,
+                "savedRenders": savedRenders, "conserving": conserving]
+    }
+
+    // Main thread: never wait on the encoder. A busy or changing stream
+    // falls back to the original capture path.
+    func shouldRender() -> Bool {
+        guard lock.`try`() else { return true }
+        defer { lock.unlock() }
+        if clients.isEmpty { return false }
+        guard !hasFocusClient, !encodeScheduled, !targetsByLane.isEmpty else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        for key in targetsByLane.keys {
+            guard let lane = lanes[key],
+                  lane.clock.canOmitCapture(at: now, profile: lane.profile,
+                      protectedUntil: max(interactionUntil, lane.refreshUntil),
+                      lastOutput: lane.lastEncoded, lastDuplicate: lane.lastDuplicate,
+                      conserving: conserving) else { return true }
+        }
+        savedRenders &+= 1
+        return false
+    }
+
     func encode(buffer: CVPixelBuffer, presentationTime: CMTime) {
         // 采集在主线程；缩放+双路编码挪到 encodeQueue，latest-wins，避免墙流拖死大窗/主线程
         lock.lock()
@@ -273,24 +327,15 @@ final class FramePublisher {
         frameSerial += 1
         let serial = frameSerial
         noteInputFrameLocked()
-        let active = Dictionary(grouping: clients, by: { $0.profile.key })
-        let hasFocus = clients.contains { !$0.profile.isWall }
+        let active = targetsByLane
+        let hasFocus = hasFocusClient
         var work: [Lane] = []
         var toStart: [Lane] = []
         for (key, group) in active {
             let existed = lanes[key] != nil
             guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
             if !existed { toStart.append(lane) }
-            let fps = max(5, lane.profile.frameRate)
-            let period = 1.0 / Double(fps)
-            let now = CFAbsoluteTimeGetCurrent()
-            if lane.lastCreditAt == 0 { lane.lastCreditAt = now }
-            lane.emitCredit += now - lane.lastCreditAt
-            lane.lastCreditAt = now
-            // 暂停后别一次补太多
-            if lane.emitCredit > period * 2 { lane.emitCredit = period * 2 }
-            if lane.emitCredit >= period {
-                lane.emitCredit -= period
+            if lane.clock.consume(at: ProcessInfo.processInfo.systemUptime, fps: lane.profile.frameRate) {
                 lane.lastEmitSerial = serial
                 work.append(lane)
             }
@@ -334,6 +379,7 @@ final class FramePublisher {
                     lock.lock()
                     let stillIdle = now >= interactionUntil && now >= lane.refreshUntil
                     if stillIdle {
+                        lane.lastDuplicate = now
                         lane.skipCount &+= 1
                         duplicateSkips &+= 1
                     }
@@ -342,6 +388,8 @@ final class FramePublisher {
                 }
             }
             lock.lock()
+            // A changed frame or a heartbeat ends the tighter idle window.
+            lane.lastDuplicate = 0
             lane.lastSubmit = ProcessInfo.processInfo.systemUptime
             lock.unlock()
             lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
@@ -548,6 +596,7 @@ final class FramePublisher {
             if c.profile.key != next.key { needRecycle = true }
             c.profile = next
         }
+        if needRecycle { refreshSessionSnapLocked() }
         lock.unlock()
         // 参数未变则不重建编码器（避免画质风暴）
         if needRecycle {
@@ -653,7 +702,7 @@ final class FramePublisher {
 
     private func broadcastConfig(_ avcC: Data, laneKey: String) {
         lock.lock()
-        let targets = clients.filter { $0.profile.key == laneKey }
+        let targets = targetsByLane[laneKey] ?? []
         lock.unlock()
         let packet = PHB1.packet(flags: .configuration, timestampUs: 0, payload: avcC)
         for c in targets {
@@ -665,7 +714,7 @@ final class FramePublisher {
         onTimestampUs?(timestampUs)
         let packet = PHB1.packet(flags: keyframe ? .keyframe : .delta, timestampUs: timestampUs, payload: avcc)
         lock.lock()
-        let targets = clients.filter { $0.profile.key == laneKey }
+        let targets = targetsByLane[laneKey] ?? []
         let lane = lanes[laneKey]
         encodedCount &+= 1
         lane?.lastEncoded = ProcessInfo.processInfo.systemUptime

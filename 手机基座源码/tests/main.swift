@@ -38,6 +38,74 @@ for fps in [5, 8, 10, 12, 15, 20] {
     precondition(VideoStreamProfile.from(query: request, defaults: .foregroundDefault).frameRate == fps)
 }
 
+// Compare the same source ticks with and without the pre-render check.
+// Include non-divisor rates and missed display callbacks.
+do {
+    for fps in [5, 8, 10, 12, 15, 20] {
+        var profile = wall
+        profile.frameRate = fps
+        for hz in [30, 37, 40, 60] {
+            for conserving in [false, true] {
+                var baseline = LaneFrameClock()
+                var optimized = LaneFrameClock()
+                var before = 0, after = 0, saved = 0
+                precondition(!baseline.consume(at: 100, fps: fps))
+                precondition(!optimized.consume(at: 100, fps: fps))
+                for i in 1...(hz * 30) {
+                    if i % 41 == 0 { continue }
+                    let t = 100 + Double(i) / Double(hz)
+                    let due = baseline.consume(at: t + 0.001, fps: fps)
+                    if due { before += 1 }
+                    if optimized.canOmitCapture(at: t, profile: profile,
+                            protectedUntil: 101, lastOutput: t - 0.1,
+                            lastDuplicate: t - 0.1, conserving: conserving) {
+                        precondition(!due)
+                        saved += 1
+                    } else if optimized.consume(at: t + 0.001, fps: fps) {
+                        after += 1
+                    }
+                }
+                // A missed tick at 30 Hz can lose a 20 fps slot even in the
+                // baseline. The preflight must never add an extra loss.
+                precondition(before == after)
+                precondition(before * 100 >= fps * 30 * 99)
+                if hz == 60 { precondition(saved > 0) }
+            }
+        }
+    }
+    var clock = LaneFrameClock()
+    precondition(!clock.consume(at: 10, fps: 15))
+    func omit(_ profile: VideoStreamProfile, until: Double = 0, output: Double = 10) -> Bool {
+        clock.canOmitCapture(at: 10.012, profile: profile, protectedUntil: until,
+            lastOutput: output, lastDuplicate: 10, conserving: true)
+    }
+    precondition(omit(wall))
+    precondition(!omit(.foregroundDefault))
+    precondition(!omit(wall, until: 11))
+    precondition(!omit(wall, output: 0))
+    precondition(!omit(wall, output: 8))
+    precondition(clock.consume(at: 15, fps: 15))
+    precondition(clock.consume(at: 15, fps: 15))
+    precondition(!clock.consume(at: 15, fps: 15))
+    print("Capture pacing checks passed")
+}
+
+// Switching between tightly packed and padded rows must not hide a pixel change.
+do {
+    var contiguous = WallIdleFilter()
+    func skipPacked(_ bytes: [UInt8], stride: Int, at time: Double) -> Bool {
+        bytes.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+            contiguous.skip(p.baseAddress!, rowBytes: 4, stride: stride, height: 2, now: time)
+        }
+    }
+    let black = [UInt8](repeating: 0, count: 8)
+    precondition(!skipPacked(black, stride: 4, at: 0))
+    precondition(!skipPacked(black, stride: 4, at: 1.1))
+    precondition(skipPacked(black, stride: 4, at: 1.15))
+    precondition(skipPacked([0,0,0,0,7,0,0,0,0,8], stride: 5, at: 1.18))
+    precondition(!skipPacked([0,0,0,0,0,0,0,1], stride: 4, at: 1.2))
+}
+
 // Exercise padded rows, heartbeat stages, single-byte changes and sustained motion.
 var idleFilter = WallIdleFilter()
 func skips(_ t: Double, pixel: UInt8 = 0, padding: UInt8 = 0) -> Bool {
@@ -121,3 +189,20 @@ let networkFailure = NSError(domain: NSURLErrorDomain, code: -1009)
 let wrapped = NSError(domain: "Download", code: 7, userInfo: [NSUnderlyingErrorKey: networkFailure])
 precondition(UpdatePackageCheck.detail(wrapped).contains("NSURLErrorDomain -1009"))
 print("Update package checks passed")
+
+do {
+    let old = NSObject(), current = NSObject()
+    var touch = TouchOwner()
+    precondition(touch.accept(old, usb: true, action: "down"))
+    precondition(touch.releaseAll() == true)
+    precondition(touch.accept(current, usb: false, action: "down"))
+    precondition(touch.release(old) == nil)
+    precondition(!touch.accept(old, usb: true, action: "cancel"))
+    precondition(touch.accept(current, usb: false, action: "move"))
+    precondition(touch.release(current) == false)
+    precondition(touch.release(current) == nil)
+    precondition(touch.accept(old, usb: true, action: "down"))
+    precondition(touch.accept(old, usb: true, action: "up"))
+    precondition(touch.releaseAll() == nil)
+    print("Touch ownership checks passed")
+}
