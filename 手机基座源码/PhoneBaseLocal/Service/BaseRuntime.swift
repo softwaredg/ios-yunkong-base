@@ -158,8 +158,9 @@ final class BaseRuntime {
         publisher.onTimestampUs = { [weak self] ts in
             self?.controlHub.latestFrameTimestampUs = ts
         }
-        capture.onCaptureSkip = { [weak self] failed in
-            self?.publisher.noteCaptureSkip(failed: failed)
+        controlHub.onPointer = { [weak self] in self?.publisher.noteInteraction() }
+        capture.onCaptureFailure = { [weak self] in
+            self?.publisher.noteCaptureFailure()
         }
         capture.onPixelBuffer = { [weak self] buffer, pts in
             self?.publisher.encode(buffer: buffer, presentationTime: pts)
@@ -959,6 +960,7 @@ final class BaseRuntime {
         let w = screenWidth
         let h = screenHeight
         let viaUsb = listenPort == usbPort
+        let duplicates = publisher.unchangedSkips
         var body: [String: Any] = [
             "protocol": "lan-phonebase",
             "version": "1.0",
@@ -971,7 +973,8 @@ final class BaseRuntime {
             "captureError": capture.lastError,
             "frames": capture.renderedFrames,
             "poolBusySkips": capture.poolBusySkips,
-            "unchangedSkips": capture.unchangedSkips,
+            "unchangedSkips": duplicates,
+            "wallDuplicateSkips": duplicates,
             "pacingSkips": capture.pacingSkips,
             "trimmedForPressure": trimmedForPressure,
             "memoryGuardSticky": trimmedForPressure,
@@ -990,6 +993,7 @@ final class BaseRuntime {
             "encoder": publisher.encoderStats,
             "videoHealth": publisher.videoHealth,
             "runtimeStats": diagnostics.snapshot(),
+            "captureTiming": capture.captureTiming,
             "videoSettings": VideoSettingsStore.shared.status,
             "memoryGuard": MemoryGuard.shared.status,
             "verifiedUpdate": true,

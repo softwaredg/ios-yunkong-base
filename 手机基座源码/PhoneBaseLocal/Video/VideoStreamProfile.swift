@@ -56,7 +56,7 @@ struct VideoStreamProfile: Hashable {
         }
         let dim = clamp(Int(query["maxDimension"] ?? "") ?? 384, 128, 1280)
         let fps = Int(query["frameRate"] ?? "") ?? 15
-        let frameRate = fps >= 20 ? 20 : 15
+        let frameRate = [5, 8, 10, 12].contains(fps) ? fps : (fps >= 20 ? 20 : 15)
         let bitrate: Int
         if let mbps = Double(query["bitrateMbps"] ?? "") {
             bitrate = Int(mbps * 1_000_000)
@@ -291,5 +291,62 @@ final class VideoSettingsStore {
 
     private func clamp(_ v: Int, _ lo: Int, _ hi: Int) -> Int {
         min(hi, max(lo, v))
+    }
+}
+
+// One instance per wall lane, accessed only on the serial encode queue.
+// Compare every visible byte, including small changes such as a caret or subtitle.
+struct WallIdleFilter {
+    private var reference: Data?
+    private var since: TimeInterval = 0
+    private var sent: TimeInterval = 0
+    private var probeAfter: TimeInterval = 0
+
+    mutating func resume(at now: TimeInterval) {
+        reference = nil
+        probeAfter = now + 0.5
+    }
+
+    func needsPixels(at now: TimeInterval) -> Bool { now >= probeAfter }
+
+    mutating func skip(_ pixels: UnsafeRawPointer, rowBytes: Int, stride: Int,
+                       height: Int, now: TimeInterval) -> Bool {
+        guard needsPixels(at: now) else { return false }
+        guard rowBytes > 0, rowBytes <= 768 * 4, height > 0, height <= 768,
+              stride >= rowBytes, stride <= 16384 else {
+            resume(at: now)
+            return false
+        }
+        let count = rowBytes * height
+        guard let previous = reference, previous.count == count else {
+            var snapshot = Data(count: count)
+            snapshot.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                for y in 0..<height {
+                    dst.baseAddress!.advanced(by: y * rowBytes)
+                        .copyMemory(from: pixels.advanced(by: y * stride), byteCount: rowBytes)
+                }
+            }
+            reference = snapshot
+            since = now
+            sent = now
+            return false
+        }
+        let same = previous.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Bool in
+            for y in 0..<height {
+                if memcmp(src.baseAddress!.advanced(by: y * rowBytes),
+                          pixels.advanced(by: y * stride), rowBytes) != 0 { return false }
+            }
+            return true
+        }
+        guard same else {
+            // Do not repeatedly synchronize GPU surfaces during video or scrolling.
+            resume(at: now)
+            return false
+        }
+        let idle = now - since
+        let interval: TimeInterval = idle >= 10 ? 1 : idle >= 3 ? 0.5 : idle >= 1 ? 0.2 : 0
+        if now - sent < interval { return true }
+        sent = now
+        return false
     }
 }

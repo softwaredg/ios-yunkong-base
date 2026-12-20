@@ -33,6 +33,33 @@ precondition(focus.maxDimension == 720 && focus.frameRate == 30 && focus.bitrate
 let low = VideoStreamProfile(profile: "wall", maxDimension: 192, frameRate: 10, bitrateBps: 500_000)
 precondition(low.limitedForPressure(true) == low)
 
+for fps in [5, 8, 10, 12, 15, 20] {
+    let request = ["profile": "wall", "frameRate": String(fps)]
+    precondition(VideoStreamProfile.from(query: request, defaults: .foregroundDefault).frameRate == fps)
+}
+
+// Exercise padded rows, heartbeat stages, single-byte changes and sustained motion.
+var idleFilter = WallIdleFilter()
+func skips(_ t: Double, pixel: UInt8 = 0, padding: UInt8 = 0) -> Bool {
+    let bytes: [UInt8] = [0,0,0,0,padding,0,0,0,pixel,padding]
+    return bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        idleFilter.skip(raw.baseAddress!, rowBytes: 4, stride: 5, height: 2, now: t)
+    }
+}
+precondition(!skips(0) && !skips(0.99))
+precondition(skips(1.05, padding: 1) && !skips(1.21))
+precondition(!skips(3.1) && skips(3.45) && !skips(3.61))
+precondition(!skips(10.1) && skips(10.9) && !skips(11.11))
+precondition(!skips(11.12, pixel: 1))
+for i in 1...120 {
+    precondition(!skips(11.12 + Double(i) / 20, pixel: UInt8(i + 1)))
+}
+idleFilter.resume(at: 20)
+precondition(!idleFilter.needsPixels(at: 20.4))
+precondition(!skips(20.6) && !skips(21.55) && skips(21.61))
+idleFilter.resume(at: 21.62)
+precondition(!skips(21.63))
+
 // Exercise immediate peer close, local shutdown while recv blocks, and a close
 // frame arriving in the same read as the HTTP upgrade. Exactly one callback.
 for i in 0..<300 {

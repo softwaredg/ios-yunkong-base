@@ -13,6 +13,7 @@ final class ControlHub {
     private let keyboardAvailable: Bool
     private let lock = NSLock()
     private var sessions: [WebSocketSession] = []
+    var onPointer: (() -> Void)?
     var latestFrameTimestampUs: UInt64 = 0
 
     /// 控制通道会话数（空闲时放慢 orientation 轮询）
@@ -158,6 +159,7 @@ final class ControlHub {
         }
         guard x.isFinite, y.isFinite, x >= 0, x <= 1, y >= 0, y <= 1 else { return }
         injector.pointer(usb: usb, action: action, x: Double(x), y: Double(y))
+        onPointer?()
     }
 
     private static func readF32LE(_ data: Data, _ offset: Int) -> Float? {
@@ -195,6 +197,7 @@ final class ControlHub {
                 return
             }
             injector.pointer(usb: usb, action: action, x: x, y: y)
+            onPointer?()
             // move 高频：不 ack，少一半往返，滑动更跟手
             if action != "move" {
                 ack(session, seq: seq, ok: true)

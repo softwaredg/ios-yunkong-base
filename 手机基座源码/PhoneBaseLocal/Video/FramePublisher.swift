@@ -16,7 +16,8 @@ final class FramePublisher {
     private var writtenCount = 0
     private var audienceEpoch = 0
     private var lastInput: TimeInterval = 0
-    private var lastStatic: TimeInterval = 0
+    private var duplicateSkips = 0
+    private var interactionUntil: TimeInterval = 0
     private var lastCaptureFailure: TimeInterval = 0
     private var frameSerial: Int64 = 0
     private var pendingEncode: (CVPixelBuffer, CMTime)?
@@ -93,6 +94,30 @@ final class FramePublisher {
         var lastConfig: Data?
         var lastEmitSerial: Int64 = 0
         var lastRecovery: TimeInterval = -.infinity
+        // refreshUntil and skipCount are protected by the publisher lock.
+        var refreshUntil: TimeInterval = 0
+        var skipCount = 0
+        private var idle = WallIdleFilter()
+
+        // encodeQueue only. No publisher lock during GPU synchronization or comparison.
+        func skipDuplicate(_ buffer: CVPixelBuffer, at now: TimeInterval, bypass: Bool) -> Bool {
+            guard !bypass else { idle.resume(at: now); return false }
+            guard idle.needsPixels(at: now) else { return false }
+            guard encodeW <= 768, encodeH <= 768,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                idle.resume(at: now)
+                return false
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                idle.resume(at: now)
+                return false
+            }
+            return idle.skip(base, rowBytes: encodeW * 4, stride: CVPixelBufferGetBytesPerRow(buffer),
+                             height: encodeH, now: now)
+        }
+
         var lastSubmit: TimeInterval = 0
         var lastEncoded: TimeInterval = 0
         /// 积分限帧：采集落在 (fps, 2·fps) 时，若用「距上次≥1/fps」会欠采样到 ~采集/2（37Hz→~20）
@@ -153,10 +178,11 @@ final class FramePublisher {
             audienceEpoch &+= 1
             lastInput = 0
             lastCaptureFailure = 0
-            lastStatic = 0
+            interactionUntil = 0
         }
         clients.append(client)
         let lane = ensureLaneLocked(p)
+        lane?.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
         refreshSessionSnapLocked()
         let n = clients.count
         let cfg = lane?.lastConfig
@@ -211,6 +237,7 @@ final class FramePublisher {
         if !online {
             for lane in lanes.values {
                 lane.lastConfig = nil
+                lane.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
                 lane.encoder.resetConfigFlag()
             }
         }
@@ -247,6 +274,7 @@ final class FramePublisher {
         let serial = frameSerial
         noteInputFrameLocked()
         let active = Dictionary(grouping: clients, by: { $0.profile.key })
+        let hasFocus = clients.contains { !$0.profile.isWall }
         var work: [Lane] = []
         var toStart: [Lane] = []
         for (key, group) in active {
@@ -296,6 +324,23 @@ final class FramePublisher {
             } else {
                 continue
             }
+            if lane.profile.isWall {
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.lock()
+                let bypass = hasFocus || now < interactionUntil || now < lane.refreshUntil
+                    || lane.lastEncoded == 0 || now - lane.lastSubmit > 1.5
+                lock.unlock()
+                if lane.skipDuplicate(buf, at: now, bypass: bypass) {
+                    lock.lock()
+                    let stillIdle = now >= interactionUntil && now >= lane.refreshUntil
+                    if stillIdle {
+                        lane.skipCount &+= 1
+                        duplicateSkips &+= 1
+                    }
+                    lock.unlock()
+                    if stillIdle { continue }
+                }
+            }
             lock.lock()
             lane.lastSubmit = ProcessInfo.processInfo.systemUptime
             lock.unlock()
@@ -328,6 +373,8 @@ final class FramePublisher {
         } else {
             targets = Array(lanes.values)
         }
+        let until = ProcessInfo.processInfo.systemUptime + 1
+        targets.forEach { $0.refreshUntil = until }
         lock.unlock()
         targets.forEach { $0.encoder.forceKeyFrame() }
     }
@@ -411,11 +458,24 @@ final class FramePublisher {
         if dropped { requestKeyframe() }
     }
 
-    func noteCaptureSkip(failed: Bool) {
+    var unchangedSkips: Int {
+        guard lock.`try`() else { return 0 }
+        defer { lock.unlock() }
+        return duplicateSkips
+    }
+
+    func noteInteraction() {
+        // Touch delivery must never wait for video. Changed pixels also wake the stream.
+        guard lock.`try`() else { return }
+        interactionUntil = ProcessInfo.processInfo.systemUptime + 1
+        lock.unlock()
+    }
+
+    func noteCaptureFailure() {
         guard lock.`try`() else { return }
         defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
-        if failed { lastCaptureFailure = now } else { lastStatic = now }
+        lastCaptureFailure = now
     }
 
     /// 仅当同一批观众仍在且该路持续有输入、无输出时，才重建该路。
@@ -435,6 +495,7 @@ final class FramePublisher {
                   !(lane.profile.isWall && self.clients.contains(where: { !$0.profile.isWall })),
                   t - lane.lastSubmit < 5, t - lane.lastEncoded >= 5 else { return false }
             lane.lastConfig = nil
+            lane.refreshUntil = t + 1
             onAttempt()
             return true
         }
@@ -459,7 +520,7 @@ final class FramePublisher {
             if focus && client.profile.isWall { state = "parked" }
             else if now - client.attachedAt < 5 && client.lastWrite == 0 { state = "starting" }
             else if recent(lastCaptureFailure) && lastCaptureFailure >= lastInput - 0.1 { state = "capture-errors" }
-            else if !recent(lastInput) { state = recent(lastStatic) ? "unchanged" : "capture-stalled" }
+            else if !recent(lastInput) { state = "capture-stalled" }
             else if !recent(lane?.lastSubmit ?? 0) { state = "encoder-input-stalled" }
             else if !recent(lane?.lastEncoded ?? 0) { state = "encoder-output-stalled" }
             else if !recent(client.lastWrite) { state = "send-stalled" }
@@ -468,6 +529,7 @@ final class FramePublisher {
             states.insert(state)
             streams.append([
                 "lane": client.profile.key, "state": state, "congested": client.congested,
+                "duplicateSkips": lane?.skipCount ?? 0,
                 "captureAgeMs": age(lastInput), "submitAgeMs": age(lane?.lastSubmit ?? 0),
                 "encodedAgeMs": age(lane?.lastEncoded ?? 0), "writeAgeMs": age(client.lastWrite)
             ])
@@ -560,6 +622,7 @@ final class FramePublisher {
         let waitMs: UInt64 = client.profile.isWall ? 2000 : 1000
         guard urgent || nowMs &- client.lastKeyRequestMs >= waitMs else { return }
         client.lastKeyRequestMs = nowMs
+        lane?.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
         lane?.encoder.forceKeyFrame()
     }
 
