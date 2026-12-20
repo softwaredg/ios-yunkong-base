@@ -62,6 +62,7 @@ final class BaseRuntime {
     private var lastIdleOrientationPollAt: Date?
     /// Home 后短暂强制竖屏：物理仍横持时 UIDevice 会继续报 3/4，桌面否则侧着显示 SpringBoard。
     private var shellPortraitUntil: Date?
+    private var sawPortraitInterfaceAfterHome = false
 
     private init() {
         let size = DeviceIdentity.screenSize()
@@ -123,11 +124,11 @@ final class BaseRuntime {
                 self.appendConnLogThrottled("视频通道 \(kind) · \(tag)", key: "video|\(tag)|\(kind)")
                 self.publisher.attach(session, profile: profile)
             }
-            srv.onControlConnect = { [weak self] session in
+            srv.onControlConnect = { [weak self] session, usb in
                 guard let self else { return }
                 let tag = listenPort == self.usbPort ? "USB" : "LAN"
                 self.appendConnLogThrottled("控制通道已连接 · \(tag)", key: "control|\(tag)")
-                self.controlHub.attach(session)
+                self.controlHub.attach(session, usb: usb || listenPort == self.usbPort)
             }
             srv.onControlAPI = { [weak self] path, query in
                 self?.handleControlAPI(path: path, query: query) ?? Data(#"{"ok":false}"#.utf8)
@@ -861,14 +862,19 @@ final class BaseRuntime {
     }
 
     private func publishCurrentOrientation() {
-        // FBS 跟前台 App 界面朝向；无则 UIDevice（巨魔环境默认有 FBS）
-        var next = InterfaceOrientationWatch.currentRaw(fallbackLast: lastPublishedOrientation)
+        let interface = InterfaceOrientationWatch.fbsActiveOrientation()
+        var next = InterfaceOrientationWatch.currentRaw(
+            fallbackLast: lastPublishedOrientation, interface: interface
+        )
         if let until = shellPortraitUntil {
-            if Date() < until {
-                // SpringBoard 竖屏；横持时仍报竖屏，避免桌面横窗侧着
-                next = 1
-            } else {
+            if interface == 1 || interface == 2 { sawPortraitInterfaceAfterHome = true }
+            // Ignore the old game's last sample during Home, but release the
+            // override on a real portrait → landscape interface transition.
+            let returned = sawPortraitInterfaceAfterHome && [3, 4, 7, 8].contains(interface ?? 0)
+            if returned || Date() >= until {
                 shellPortraitUntil = nil
+            } else {
+                next = 1
             }
         }
         guard next != lastPublishedOrientation else { return }
@@ -880,6 +886,7 @@ final class BaseRuntime {
 
     /// PC/本机 Home 后：先广播竖屏，再保持数秒，等 UIDevice 回到竖持或横屏游戏重新上报。
     func forceShellPortraitAfterHome() {
+        sawPortraitInterfaceAfterHome = false
         shellPortraitUntil = Date().addingTimeInterval(4)
         let next = 1
         guard next != lastPublishedOrientation else {

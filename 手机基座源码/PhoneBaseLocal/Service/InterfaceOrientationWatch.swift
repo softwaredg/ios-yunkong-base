@@ -16,8 +16,10 @@ enum InterfaceOrientationWatch {
     }
 
     /// UIInterfaceOrientation raw 1…8（桌面 3/4/7/8 当横屏）
-    /// 投屏优先物理朝向：Helper 进程里 FBS 常钉在自身竖屏，会盖住横屏游戏/横持。
-    static func currentRaw(fallbackLast: Int) -> Int {
+    /// 横屏游戏可锁定方向，即使手机竖放。Helper 的 FBS 也可能固定报竖屏，
+    /// 所以没有明确的横屏界面信号时仍保留物理朝向回退。
+    static func currentRaw(fallbackLast: Int, interface: Int?) -> Int {
+        if let interface, [3, 4, 7, 8].contains(interface) { return interface }
         switch UIDevice.current.orientation {
         case .portrait: return 1
         case .portraitUpsideDown: return 2
@@ -25,7 +27,7 @@ enum InterfaceOrientationWatch {
         case .landscapeRight: return 4
         default: break
         }
-        if let o = fbsActiveOrientation(), (1 ... 8).contains(o) {
+        if let o = interface, (1 ... 4).contains(o) {
             return o
         }
         // Helper 无前台 scene；少碰 connectedScenes，避免轮询分配
@@ -40,7 +42,7 @@ enum InterfaceOrientationWatch {
         return fallbackLast
     }
 
-    private static func fbsActiveOrientation() -> Int? {
+    static func fbsActiveOrientation() -> Int? {
         bootstrap()
         guard let obs = fbsObserver else { return nil }
         let sel = NSSelectorFromString("activeInterfaceOrientation")

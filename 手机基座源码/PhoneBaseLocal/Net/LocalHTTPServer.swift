@@ -29,7 +29,7 @@ final class LocalHTTPServer {
     /// GET /api/run-log；POST /api/run-log/clear
     var onRunLog: ((String, String) -> Data)?
     var onVideoConnect: ((WebSocketSession, [String: String]) -> Void)?
-    var onControlConnect: ((WebSocketSession) -> Void)?
+    var onControlConnect: ((WebSocketSession, Bool) -> Void)?
 
     var bonjourName: String = "PhoneBaseLocal"
     var bonjourTXT: [String: String] = [:]
@@ -349,7 +349,7 @@ final class LocalHTTPServer {
         if path == "/video" {
             onVideoConnect?(session, query)
         } else {
-            onControlConnect?(session)
+            onControlConnect?(session, query["transport"] == "usb")
         }
         session.start(initial: leftover)
         return true
