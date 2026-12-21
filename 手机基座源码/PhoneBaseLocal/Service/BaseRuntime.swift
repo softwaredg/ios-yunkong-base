@@ -62,7 +62,7 @@ final class BaseRuntime {
     private var memBaselineAwaitLiveRebase = false
     private var lastIdleOrientationPollAt: Date?
     /// Home 后短暂强制竖屏：物理仍横持时 UIDevice 会继续报 3/4，桌面否则侧着显示 SpringBoard。
-    private var shellPortraitUntil: Date?
+    private var homeStartedAt: Date?
     private var sawPortraitInterfaceAfterHome = false
 
     private init() {
@@ -878,13 +878,19 @@ final class BaseRuntime {
         var next = InterfaceOrientationWatch.currentRaw(
             fallbackLast: lastPublishedOrientation, interface: interface
         )
-        if let until = shellPortraitUntil {
+        if let started = homeStartedAt {
             if interface == 1 || interface == 2 { sawPortraitInterfaceAfterHome = true }
             // Ignore the old game's last sample during Home, but release the
             // override on a real portrait → landscape interface transition.
-            let returned = sawPortraitInterfaceAfterHome && [3, 4, 7, 8].contains(interface ?? 0)
-            if returned || Date() >= until {
-                shellPortraitUntil = nil
+            // A quick app launch can fall between two 600 ms polls. After the
+            // Home animation, accept an explicit landscape interface even if
+            // we never sampled SpringBoard. Physical tilt alone is insufficient.
+            let elapsed = Date().timeIntervalSince(started)
+            let animationDone = elapsed >= 0.9
+            let returned = (sawPortraitInterfaceAfterHome || animationDone)
+                && [3, 4, 7, 8].contains(interface ?? 0)
+            if returned || elapsed >= 4 {
+                homeStartedAt = nil
             } else {
                 next = 1
             }
@@ -896,10 +902,17 @@ final class BaseRuntime {
         NSLog("[Runtime] orientation=%d", next)
     }
 
-    /// PC/本机 Home 后：先广播竖屏，再保持数秒，等 UIDevice 回到竖持或横屏游戏重新上报。
+    /// Home 后先广播竖屏，过渡期间加采样，避免漏掉短暂的桌面状态。
     func forceShellPortraitAfterHome() {
         sawPortraitInterfaceAfterHome = false
-        shellPortraitUntil = Date().addingTimeInterval(4)
+        let started = Date()
+        homeStartedAt = started
+        for delay in [0.35, 0.95] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.homeStartedAt == started else { return }
+                self.publishCurrentOrientation()
+            }
+        }
         let next = 1
         guard next != lastPublishedOrientation else {
             // 已是 1 也要 bump，触发桌面重布局
