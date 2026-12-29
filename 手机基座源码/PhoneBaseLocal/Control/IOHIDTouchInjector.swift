@@ -100,10 +100,59 @@ final class IOHIDTouchInjector: TouchInjector {
         NSLog(ok ? "[IOHID] ready (tipa STHID path)" : "[IOHID] unavailable")
     }
 
-    func pointer(action: String, x: Double, y: Double) {
+    // A queued USB move owns its position in the serial HID queue. Later
+    // coordinates can replace it only until the next gesture boundary.
+    private final class USBMove {
+        var point: (Double, Double)
+        init(_ x: Double, _ y: Double) { point = (x, y) }
+    }
+    private var pendingUSBMove: USBMove?
+
+    private func usbPointer(action: String, x: Double, y: Double) {
+        moveLock.lock()
+        defer { moveLock.unlock() }
+        if action == "move" {
+            if let pendingUSBMove {
+                pendingUSBMove.point = (x, y)
+                return
+            }
+            let move = USBMove(x, y)
+            pendingUSBMove = move
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.moveLock.lock()
+                if self.pendingUSBMove === move { self.pendingUSBMove = nil }
+                let point = move.point
+                self.moveLock.unlock()
+                self.pointerLocked(action: "move", x: point.0, y: point.1)
+            }
+            return
+        }
+        pendingUSBMove = nil
+        queue.async { [weak self] in
+            guard let self else { return }
+            if action == "cancel" {
+                self.pointerLocked(action: action, x: self.lastX, y: self.lastY)
+                return
+            }
+            // A release may carry a newer position than the last mouse move.
+            if action == "up", self.touching, x != self.lastX || y != self.lastY {
+                self.lastX = x
+                self.lastY = y
+                self.postHand(phase: .moved, x: x, y: y)
+            }
+            self.pointerLocked(action: action, x: x, y: y)
+        }
+    }
+
+    func pointer(usb: Bool, action: String, x: Double, y: Double) {
         guard isAvailable else { return }
         let nx = min(max(x, 0), 1)
         let ny = min(max(y, 0), 1)
+        if usb {
+            usbPointer(action: action, x: nx, y: ny)
+            return
+        }
         if action == "move" {
             moveLock.lock()
             moveQueue.append((nx, ny))

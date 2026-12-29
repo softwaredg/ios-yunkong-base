@@ -12,7 +12,9 @@ final class ControlHub {
     private let textAvailable: Bool
     private let keyboardAvailable: Bool
     private let lock = NSLock()
+    private var touch = TouchOwner()
     private var sessions: [WebSocketSession] = []
+    var onPointer: (() -> Void)?
     var latestFrameTimestampUs: UInt64 = 0
 
     /// 控制通道会话数（空闲时放慢 orientation 轮询）
@@ -76,7 +78,7 @@ final class ControlHub {
         copy.forEach { $0.sendText(text) }
     }
 
-    func attach(_ session: WebSocketSession) {
+    func attach(_ session: WebSocketSession, usb: Bool = false) {
         lock.lock()
         sessions.append(session)
         lock.unlock()
@@ -100,15 +102,19 @@ final class ControlHub {
 
         session.onText = { [weak self, weak session] text in
             guard let self, let session else { return }
-            self.handle(text: text, session: session)
+            self.handle(text: text, session: session, usb: usb)
         }
-        session.onBinary = { [weak self] data in
-            self?.handleBinary(data)
+        session.onBinary = { [weak self, weak session] data in
+            guard let self, let session else { return }
+            self.handleBinary(data, session: session, usb: usb)
         }
         session.onClose = { [weak self, weak session] in
             guard let self, let session else { return }
             self.lock.lock()
             self.sessions.removeAll { $0 === session }
+            if let transport = self.touch.release(session) {
+                self.injector.pointer(usb: transport, action: "cancel", x: 0, y: 0)
+            }
             self.lock.unlock()
         }
     }
@@ -117,6 +123,9 @@ final class ControlHub {
         lock.lock()
         let copy = sessions
         sessions.removeAll()
+        if let transport = touch.releaseAll() {
+            injector.pointer(usb: transport, action: "cancel", x: 0, y: 0)
+        }
         lock.unlock()
         copy.forEach { $0.close() }
     }
@@ -139,9 +148,21 @@ final class ControlHub {
         ]
     }
 
+    // Serialize ownership changes with disconnect. The injector only schedules HID work.
+    private func routePointer(_ session: WebSocketSession, usb: Bool, action: String, x: Double, y: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessions.contains(where: { $0 === session }) else { return }
+        if action == "down", let previous = touch.releaseAll() {
+            injector.pointer(usb: previous, action: "cancel", x: 0, y: 0)
+        }
+        guard touch.accept(session, usb: usb, action: action) else { return }
+        injector.pointer(usb: usb, action: action, x: x, y: y)
+    }
+
     /// 二进制 pointer：`P1` + action u8 + x f32 LE + y f32 LE（共 11 字节）
     /// action: 0=up 1=down 2=move 3=cancel
-    private func handleBinary(_ data: Data) {
+    private func handleBinary(_ data: Data, session: WebSocketSession, usb: Bool) {
         guard data.count >= 11, data[0] == 0x50, data[1] == 0x31 else { return }
         let actionCode = data[2]
         guard let x = Self.readF32LE(data, 3), let y = Self.readF32LE(data, 7) else { return }
@@ -151,13 +172,14 @@ final class ControlHub {
         case 1: action = "down"
         case 2: action = "move"
         case 3:
-            injector.pointer(action: "cancel", x: 0, y: 0)
+            routePointer(session, usb: usb, action: "cancel", x: 0, y: 0)
             return
         default:
             return
         }
         guard x.isFinite, y.isFinite, x >= 0, x <= 1, y >= 0, y <= 1 else { return }
-        injector.pointer(action: action, x: Double(x), y: Double(y))
+        routePointer(session, usb: usb, action: action, x: Double(x), y: Double(y))
+        onPointer?()
     }
 
     private static func readF32LE(_ data: Data, _ offset: Int) -> Float? {
@@ -169,7 +191,7 @@ final class ControlHub {
         return Float(bitPattern: UInt32(littleEndian: bits))
     }
 
-    private func handle(text: String, session: WebSocketSession) {
+    private func handle(text: String, session: WebSocketSession, usb: Bool) {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String
@@ -183,7 +205,7 @@ final class ControlHub {
             let seq = intVal(obj["seq"]) ?? 0
             if action == "cancel" {
                 // 必须抬指：样板 cancelGesture；旧逻辑只 ack 会幽灵按住 / 悬浮球拖丢
-                injector.pointer(action: "cancel", x: 0, y: 0)
+                routePointer(session, usb: usb, action: "cancel", x: 0, y: 0)
                 ack(session, seq: seq, ok: true)
                 return
             }
@@ -194,7 +216,8 @@ final class ControlHub {
                 ack(session, seq: seq, ok: false, error: "bad coords")
                 return
             }
-            injector.pointer(action: action, x: x, y: y)
+            routePointer(session, usb: usb, action: action, x: x, y: y)
+            onPointer?()
             // move 高频：不 ack，少一半往返，滑动更跟手
             if action != "move" {
                 ack(session, seq: seq, ok: true)

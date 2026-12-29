@@ -29,7 +29,7 @@ final class LocalHTTPServer {
     /// GET /api/run-log；POST /api/run-log/clear
     var onRunLog: ((String, String) -> Data)?
     var onVideoConnect: ((WebSocketSession, [String: String]) -> Void)?
-    var onControlConnect: ((WebSocketSession) -> Void)?
+    var onControlConnect: ((WebSocketSession, Bool) -> Void)?
 
     var bonjourName: String = "PhoneBaseLocal"
     var bonjourTXT: [String: String] = [:]
@@ -345,14 +345,13 @@ final class LocalHTTPServer {
         var tv = timeval(tv_sec: 0, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout.size(ofValue: tv)))
         let session = WebSocketSession(socketFd: fd, queue: queue)
-        session.takeOwnership()
-        _ = leftover
-        session.start()
+        // 必须先注册 onClose，避免刚升级就断开的连接残留在视频或控制列表。
         if path == "/video" {
             onVideoConnect?(session, query)
         } else {
-            onControlConnect?(session)
+            onControlConnect?(session, query["transport"] == "usb")
         }
+        session.start(initial: leftover)
         return true
     }
 

@@ -33,13 +33,14 @@ final class H264Encoder {
     /// kVTInvalidSessionErr
     private static let vtInvalidSession: OSStatus = -12903
 
-    init(width: Int, height: Int, bitrateBps: Int = 6_000_000, frameRate: Int = 60) {
+    init(width: Int, height: Int, bitrateBps: Int = 3_000_000, frameRate: Int = 30) {
         self.width = Int32(max(2, width - (width % 2)))
         self.height = Int32(max(2, height - (height % 2)))
         self.bitrateBps = max(400_000, bitrateBps)
         self.frameRate = max(5, min(60, frameRate))
         self.queue = DispatchQueue(
-            label: "cn.local.phonebase.local.encoder.\(width)x\(height).\(UUID().uuidString.prefix(6))"
+            label: "cn.local.phonebase.local.encoder.\(width)x\(height).\(UUID().uuidString.prefix(6))",
+            autoreleaseFrequency: .workItem
         )
     }
 
@@ -417,3 +418,4 @@ private func compressionCallback(
     guard status == noErr, let sampleBuffer else { return }
     encoder.handle(sampleBuffer: sampleBuffer)
 }
+

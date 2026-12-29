@@ -43,6 +43,13 @@ final class ServiceGateway {
         return cachedRunning
     }
 
+    /// 启动流程尚未完成时，watchdog 不得并发发起第二次恢复。
+    var isStarting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return startInFlight
+    }
+
     var isInProcess: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -112,14 +119,15 @@ final class ServiceGateway {
     }
 
     @discardableResult
-    func start(automatic: Bool = false, initial: Bool = false) -> Bool {
+    func start(automatic: Bool = false, initial: Bool = false, recoverLocal: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !stopping else { return false }
         if automatic {
+            guard !ServeIntent.handingOff, !ServeIntent.userStoppedBefore else { return false }
             guard !userStopped, ServeIntent.shouldServe || (initial && !ServeIntent.userStoppedBefore) else { return false }
             // 已在本进程投屏时，不因一次探活超时拆掉现有连接。
-            if BaseRuntime.shared.isRunning { return true }
+            if BaseRuntime.shared.isRunning && !recoverLocal { return true }
         }
         if startInFlight { return true }
         userStopped = false
@@ -132,9 +140,14 @@ final class ServiceGateway {
         }
         operations.async { [weak self] in
             guard let self else { return }
-            _ = self.startBlocking(epoch: myEpoch)
+            // 多次探活失败后的本机恢复必须再确认，避免重启已自行恢复的服务。
+            if !recoverLocal || !HelperLauncher.tipaHealthy(expectVersion: "") {
+                _ = self.startBlocking(epoch: myEpoch)
+            }
             self.lock.lock()
-            self.startInFlight = false
+            if self.epoch == myEpoch {
+                self.startInFlight = false
+            }
             self.lock.unlock()
             self.refreshStatus()
         }
@@ -143,7 +156,7 @@ final class ServiceGateway {
 
     @discardableResult
     private func startBlocking(epoch myEpoch: UInt64) -> Bool {
-        if isStale(myEpoch) { return false }
+        if isStale(myEpoch) || ServeIntent.handingOff { return false }
 
         // 主进程让出口，交给 Helper 常驻听 11019
         if BaseRuntime.shared.isRunning {
@@ -160,7 +173,9 @@ final class ServiceGateway {
         let helperOk = HelperLauncher.ensureRunning()
         if isStale(myEpoch) { return false }
 
-        let deadline = Date().addingTimeInterval(6)
+        // UIKit/helper 冷启动可能跨过一次后台切换；必须把“已 spawn”与“已监听”分开，
+        // 给 /api/info 足够时间成功，避免 watchdog 在启动窗口内再次 stop/start。
+        let deadline = Date().addingTimeInterval(15)
         var healthy = Self.helperServing()
         while !healthy && Date() < deadline {
             if isStale(myEpoch) { return false }

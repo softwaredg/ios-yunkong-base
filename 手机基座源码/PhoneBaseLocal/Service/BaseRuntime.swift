@@ -52,6 +52,7 @@ final class BaseRuntime {
     private var recoveryID: UUID?
     private let diagnostics = StreamDiagnostics()
     private var videoHealthTimer: DispatchSourceTimer?
+    private var thermalObserver: NSObjectProtocol?
     private var pressureSource: DispatchSourceMemoryPressure?
     private let memSoftReclaimMinDrop: UInt64 = 2 * 1024 * 1024
     private let memCreepDeltaBytes: UInt64 = 24 * 1024 * 1024
@@ -61,7 +62,8 @@ final class BaseRuntime {
     private var memBaselineAwaitLiveRebase = false
     private var lastIdleOrientationPollAt: Date?
     /// Home 后短暂强制竖屏：物理仍横持时 UIDevice 会继续报 3/4，桌面否则侧着显示 SpringBoard。
-    private var shellPortraitUntil: Date?
+    private var homeStartedAt: Date?
+    private var sawPortraitInterfaceAfterHome = false
 
     private init() {
         let size = DeviceIdentity.screenSize()
@@ -123,11 +125,11 @@ final class BaseRuntime {
                 self.appendConnLogThrottled("视频通道 \(kind) · \(tag)", key: "video|\(tag)|\(kind)")
                 self.publisher.attach(session, profile: profile)
             }
-            srv.onControlConnect = { [weak self] session in
+            srv.onControlConnect = { [weak self] session, usb in
                 guard let self else { return }
                 let tag = listenPort == self.usbPort ? "USB" : "LAN"
                 self.appendConnLogThrottled("控制通道已连接 · \(tag)", key: "control|\(tag)")
-                self.controlHub.attach(session)
+                self.controlHub.attach(session, usb: usb || listenPort == self.usbPort)
             }
             srv.onControlAPI = { [weak self] path, query in
                 self?.handleControlAPI(path: path, query: query) ?? Data(#"{"ok":false}"#.utf8)
@@ -157,8 +159,10 @@ final class BaseRuntime {
         publisher.onTimestampUs = { [weak self] ts in
             self?.controlHub.latestFrameTimestampUs = ts
         }
-        capture.onCaptureSkip = { [weak self] failed in
-            self?.publisher.noteCaptureSkip(failed: failed)
+        controlHub.onPointer = { [weak self] in self?.publisher.noteInteraction() }
+        capture.shouldRender = { [weak self] in self?.publisher.shouldRender() ?? true }
+        capture.onCaptureFailure = { [weak self] in
+            self?.publisher.noteCaptureFailure()
         }
         capture.onPixelBuffer = { [weak self] buffer, pts in
             self?.publisher.encode(buffer: buffer, presentationTime: pts)
@@ -170,8 +174,12 @@ final class BaseRuntime {
         MemoryGuard.shared.onOverLimit = { [weak self] _ in
             self?.memWorkQueue.async { self?.beginRecovery(hard: true) }
         }
+        MemoryGuard.shared.onLowHeadroom = { [weak self] in
+            self?.memWorkQueue.async { self?.respondToPressure(critical: false) }
+        }
         MemoryGuard.shared.onRecovered = { [weak self] in
             self?.memWorkQueue.async {
+                guard self?.isRunning == true, !MemoryGuard.shared.trimmedForPressure else { return }
                 VideoSettingsStore.shared.setPressureTrimmed(false)
                 self?.syncCaptureRateFromSettings()
                 self?.publisher.applyDefaultsFromSettings()
@@ -184,8 +192,16 @@ final class BaseRuntime {
         }
         syncCaptureRateFromSettings()
         startMemMetricsTimer()
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.publisher.samplePowerState() }
+        publisher.samplePowerState()
         startVideoHealthTimer()
         // FBSOrientationObserver 延到真正读朝向时再 bootstrap
+    }
+
+    deinit {
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
     }
 
     /// 长连诊断：clients/lanes/footprint，便于确认泄漏是否收敛
@@ -195,6 +211,7 @@ final class BaseRuntime {
         timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
+            self.publisher.samplePowerState()
             let health = self.publisher.videoHealth
             let action = self.diagnostics.sample(health)
             guard let epoch = health["epoch"] as? Int else { return }
@@ -224,7 +241,7 @@ final class BaseRuntime {
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: memWorkQueue)
         pressure.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
-            self.trimCaches(reason: "system-pressure")
+            self.respondToPressure(critical: self.pressureSource?.data.contains(.critical) == true)
         }
         pressureSource = pressure
         pressure.resume()
@@ -295,7 +312,30 @@ final class BaseRuntime {
         }
     }
 
-    /// 压力通知只清缓存。投屏时保留采集、编码和待发送关键帧。
+    private var lastReliefAt: TimeInterval = -.infinity
+    private var lastCriticalAt: TimeInterval = -.infinity
+
+    // 只在 memWorkQueue 运行。连续通知延长降档，但不连续重建编码器。
+    private func respondToPressure(critical: Bool) {
+        guard isRunning else { return }
+        let guardrail = MemoryGuard.shared
+        guardrail.notePressure(critical: critical)
+        let now = ProcessInfo.processInfo.systemUptime
+        let urgent = critical && now - lastCriticalAt >= 30
+        guard urgent || now - lastReliefAt >= 5 else { return }
+        lastReliefAt = now
+        trimCaches(reason: critical ? "critical" : "low-memory")
+        guard guardrail.automatic else { return }
+        let alreadyTrimmed = trimmedForPressure
+        if !alreadyTrimmed { handleMemoryTrim(bytes: MemoryGuard.physFootprint()) }
+        if urgent {
+            lastCriticalAt = now
+            if alreadyTrimmed && recoveryID == nil {
+                releaseUnusedMemory(reason: "critical")
+            }
+        }
+    }
+
     private func trimCaches(reason: String) {
         let before = MemoryGuard.physFootprint()
         publisher.discardBacklogForPressure()
@@ -396,9 +436,9 @@ final class BaseRuntime {
     }
 
     private func syncCaptureRateFromSettings() {
-        // 采集固定 60Hz；各路编码在 FramePublisher 按 lane.frameRate 对 60 抽帧。
-        // 若采集也跟 settings 限到 30，再 stride=60/30，大窗会变成约 15fps（实测 ~12）。
-        capture.setTargetFrameRate(60)
+        // 默认采集 30Hz，压力期间保持 30Hz；编码器按各路 profile 抽帧。
+        let rate = 30
+        DispatchQueue.main.async { [weak self] in self?.capture.setTargetFrameRate(rate) }
     }
 
     private var trimmedForPressure: Bool {
@@ -414,6 +454,7 @@ final class BaseRuntime {
     }
 
     private func hardExitForMemory(bytes: UInt64, reason: String) {
+        guard !ServeIntent.userStoppedBefore, !UpdateMarker.exists else { return }
         AppRunLog.shared.append("内存保护重启 · \(reason) · \(bytes) bytes")
         MemoryGuard.shared.markRestarting()
         notify(
@@ -424,20 +465,41 @@ final class BaseRuntime {
         // 必须等 Helper 真正听 11019 再 exit；失败则清掉僵 Helper，主进程续服（勿盲退留空窗）。
         let handed = ProcessWatchdog.spawnDeferredRelaunch(delayMs: 800, waitHealthy: true)
         if handed {
-            AppRunLog.shared.append(
-                "硬重启移交成功 · Helper 已听 11019 · 主进程退出 reason=\(reason) footprint=\(bytes)"
-            )
+            // 主 UI 已卸载采集和编码，若内存已回落则留下看门狗。
+            if !ProcessRole.isHelper, ServeIntent.shouldServe, !ServeIntent.userStoppedBefore {
+                PixelBufferScaler.releasePools()
+                malloc_zone_pressure_relief(nil, 0)
+                let remaining = MemoryGuard.physFootprint()
+                if remaining > 0, remaining < MemoryGuard.shared.clearTrimBelowBytes {
+                    MemoryGuard.shared.finishHandoff()
+                    BackgroundKeepAlive.shared.start()
+                    ServiceWatchdog.shared.start()
+                    AppRunLog.shared.append("内存移交成功 · 保留主界面守护 footprint=\(remaining)")
+                    return
+                }
+            }
+            AppRunLog.shared.append("内存移交成功 · 旧进程退出 reason=\(reason)")
             AppRunLog.shared.flush()
             exit(0)
         }
+        guard !ServeIntent.userStoppedBefore, !UpdateMarker.exists else {
+            MemoryGuard.shared.markWaitingIdle()
+            return
+        }
         let tipaOk = HelperLauncher.tipaHealthy(expectVersion: "")
+        if tipaOk {
+            MemoryGuard.shared.finishHandoff()
+            if ProcessRole.isHelper { exit(0) }
+            BackgroundKeepAlive.shared.start()
+            return
+        }
         AppRunLog.shared.append(
             "硬重启移交失败 · 主进程软恢复续服 reason=\(reason) footprint=\(bytes) tipaHealthy=\(tipaOk ? 1 : 0)"
         )
         AppRunLog.shared.flush()
-        HelperLauncher.terminateHelper()
-        usleep(200_000)
+        // spawnReplacementHelper 已清理失败的子进程，不能误停同时恢复的服务。
         MemoryGuard.shared.markWaitingIdle()
+        guard !ServeIntent.userStoppedBefore else { return }
         // 硬交班失败才软续服保活（不指望它清内存）
         if isRunning {
             _ = softRestart(reason: "memory-guard-hard-fallback", note: false)
@@ -492,7 +554,8 @@ final class BaseRuntime {
             // 只有通过硬阈持续时间和冷却检查的回调可以升级。
             guard hard else { return }
             if after < MemoryGuard.shared.memoryLimitBytes { return }
-            if self.injector.controlInputPending {
+            if self.injector.controlInputPending, stage == .buffers,
+               MemoryGuard.shared.canDeferForInput {
                 MemoryGuard.shared.markWaitingIdle()
                 return
             }
@@ -635,10 +698,9 @@ final class BaseRuntime {
                     return jsonOK(["action": "restart", "mode": "hard", "handedOff": true])
                 }
                 AppRunLog.shared.append("control-hard：Helper 未就绪，改为软重启")
-                HelperLauncher.terminateHelper()
-                usleep(200_000)
                 MemoryGuard.shared.markWaitingIdle()
                 memWorkQueue.async { [weak self] in
+                    guard !ServeIntent.userStoppedBefore, !HelperLauncher.tipaHealthy(expectVersion: "") else { return }
                     _ = self?.softRestart(reason: "control-hard-fallback")
                 }
                 return jsonOK(["action": "restart", "mode": "soft", "handedOff": false])
@@ -690,7 +752,6 @@ final class BaseRuntime {
         }
         do {
             try startListeners()
-            syncCaptureRateFromSettings()
             diagnostics.reset()
             isRunning = true
             MemoryGuard.shared.start()
@@ -699,6 +760,7 @@ final class BaseRuntime {
             } else if VideoSettingsStore.shared.isPressureTrimmed {
                 MemoryGuard.shared.setTrimmedForPressure(true)
             }
+            syncCaptureRateFromSettings()
             BackgroundKeepAlive.shared.start()
             setStreamingActive(false)
             refreshMemBaseline()
@@ -713,7 +775,6 @@ final class BaseRuntime {
             usleep(200_000)
             do {
                 try startListeners()
-                syncCaptureRateFromSettings()
                 diagnostics.reset()
                 isRunning = true
                 MemoryGuard.shared.start()
@@ -722,6 +783,7 @@ final class BaseRuntime {
                 } else if VideoSettingsStore.shared.isPressureTrimmed {
                     MemoryGuard.shared.setTrimmedForPressure(true)
                 }
+                syncCaptureRateFromSettings()
                 BackgroundKeepAlive.shared.start()
                 setStreamingActive(false)
                 refreshMemBaseline()
@@ -811,14 +873,25 @@ final class BaseRuntime {
     }
 
     private func publishCurrentOrientation() {
-        // FBS 跟前台 App 界面朝向；无则 UIDevice（巨魔环境默认有 FBS）
-        var next = InterfaceOrientationWatch.currentRaw(fallbackLast: lastPublishedOrientation)
-        if let until = shellPortraitUntil {
-            if Date() < until {
-                // SpringBoard 竖屏；横持时仍报竖屏，避免桌面横窗侧着
-                next = 1
+        let interface = InterfaceOrientationWatch.fbsActiveOrientation()
+        var next = InterfaceOrientationWatch.currentRaw(
+            fallbackLast: lastPublishedOrientation, interface: interface
+        )
+        if let started = homeStartedAt {
+            if interface == 1 || interface == 2 { sawPortraitInterfaceAfterHome = true }
+            // Ignore the old game's last sample during Home, but release the
+            // override on a real portrait → landscape interface transition.
+            // A quick app launch can fall between two 600 ms polls. After the
+            // Home animation, accept an explicit landscape interface even if
+            // we never sampled SpringBoard. Physical tilt alone is insufficient.
+            let elapsed = Date().timeIntervalSince(started)
+            let animationDone = elapsed >= 0.9
+            let returned = (sawPortraitInterfaceAfterHome || animationDone)
+                && [3, 4, 7, 8].contains(interface ?? 0)
+            if returned || elapsed >= 4 {
+                homeStartedAt = nil
             } else {
-                shellPortraitUntil = nil
+                next = 1
             }
         }
         guard next != lastPublishedOrientation else { return }
@@ -828,9 +901,17 @@ final class BaseRuntime {
         NSLog("[Runtime] orientation=%d", next)
     }
 
-    /// PC/本机 Home 后：先广播竖屏，再保持数秒，等 UIDevice 回到竖持或横屏游戏重新上报。
+    /// Home 后先广播竖屏，过渡期间加采样，避免漏掉短暂的桌面状态。
     func forceShellPortraitAfterHome() {
-        shellPortraitUntil = Date().addingTimeInterval(4)
+        sawPortraitInterfaceAfterHome = false
+        let started = Date()
+        homeStartedAt = started
+        for delay in [0.35, 0.95] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.homeStartedAt == started else { return }
+                self.publishCurrentOrientation()
+            }
+        }
         let next = 1
         guard next != lastPublishedOrientation else {
             // 已是 1 也要 bump，触发桌面重布局
@@ -902,6 +983,7 @@ final class BaseRuntime {
         let w = screenWidth
         let h = screenHeight
         let viaUsb = listenPort == usbPort
+        let duplicates = publisher.unchangedSkips
         var body: [String: Any] = [
             "protocol": "lan-phonebase",
             "version": "1.0",
@@ -914,7 +996,8 @@ final class BaseRuntime {
             "captureError": capture.lastError,
             "frames": capture.renderedFrames,
             "poolBusySkips": capture.poolBusySkips,
-            "unchangedSkips": capture.unchangedSkips,
+            "unchangedSkips": duplicates,
+            "wallDuplicateSkips": duplicates,
             "pacingSkips": capture.pacingSkips,
             "trimmedForPressure": trimmedForPressure,
             "memoryGuardSticky": trimmedForPressure,
@@ -933,6 +1016,8 @@ final class BaseRuntime {
             "encoder": publisher.encoderStats,
             "videoHealth": publisher.videoHealth,
             "runtimeStats": diagnostics.snapshot(),
+            "captureTiming": capture.captureTiming,
+            "captureSavings": publisher.captureSavings,
             "videoSettings": VideoSettingsStore.shared.status,
             "memoryGuard": MemoryGuard.shared.status,
             "verifiedUpdate": true,
@@ -1083,3 +1168,6 @@ private final class StreamDiagnostics {
         return result
     }
 }
+
+
+

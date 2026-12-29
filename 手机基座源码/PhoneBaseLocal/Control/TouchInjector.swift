@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 
 protocol TouchInjector: AnyObject {
-    func pointer(action: String, x: Double, y: Double)
+    func pointer(usb: Bool, action: String, x: Double, y: Double)
     func pressHome()
     /// 双击 Home → 多任务/App Switcher
     func pressAppSwitcher()
@@ -35,7 +35,7 @@ enum TouchInjectors {
 final class LogTouchInjector: TouchInjector {
     var controlInputPending: Bool { false }
 
-    func pointer(action: String, x: Double, y: Double) {
+    func pointer(usb: Bool, action: String, x: Double, y: Double) {
         NSLog("[Touch] %@ (%.4f, %.4f)", action, x, y)
     }
 
