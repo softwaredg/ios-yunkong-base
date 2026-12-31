@@ -73,6 +73,11 @@ grep -E 'global-capture|no-sandbox|persona-mgmt' "$ENT_XML" || {
 }
 BIN="$APP_IN_STAGE/${APP_NAME}"
 HELPER_BIN="$APP_IN_STAGE/PhoneBaseHelper"
+if [[ ! -f "$HELPER_BIN" || ! -x "$HELPER_BIN" ]]; then
+  echo "error: missing or non-executable embedded PhoneBaseHelper: $HELPER_BIN" >&2
+  exit 1
+fi
+echo "verified embedded PhoneBaseHelper: $HELPER_BIN"
 # Prefer codesign adhoc — reliable on GHA macOS; brew ldid 2.1.5 was embedding <dict/>.
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - --entitlements "$ENT_XML" --generate-entitlement-der "$BIN"
@@ -158,3 +163,4 @@ fi
 echo "VERSION=${VERSION}"
 echo "wrote $TIPA"
 ls -la "$TIPA"
+

@@ -7,7 +7,7 @@ import Darwin
 
 /// 系统级全屏采集（对齐 Direct `PBCapture`）：
 /// `CARenderServerRenderDisplay` + IOSurface CVPixelBufferPool。
-/// 对齐样板：dirty-skip + encode-rate pacing。
+/// 保留显示时钟，已确定不会编码的小窗时隙可跳过整屏渲染。
 final class DisplayCapture: NSObject {
     enum Backend: String {
         case direct
@@ -27,26 +27,36 @@ final class DisplayCapture: NSObject {
 
     private var pool: CVPixelBufferPool?
     private var renderDisplay: RenderDisplayFn?
-    private var dirtyFrameCount: DirtyCountFn?
     private let displayName = "LCD" as CFString
     /// 对齐样板 poolBusySkips：池分配失败时跳帧计数
     private(set) var poolBusySkips: Int = 0
-    private(set) var unchangedSkips: Int = 0
     private(set) var pacingSkips: Int = 0
-    private var lastDirtyCount: UInt64 = 0
-    private var hasDirtyCount = false
     private var forceFrame = false
-    private var targetFrameRate: Int = 60
-    private var nextDueUs: UInt64 = 0
-    private var lastAcceptedUs: UInt64 = 0
 
-    var onCaptureSkip: ((Bool) -> Void)?
+    // Pair the existing PHB1 PTS with capture time without changing encoder timing.
+    private let timingLock = NSLock()
+    private var samples: [(pts: UInt64, start: UInt64)] = []
+
+    var captureTiming: [[UInt64]] {
+        timingLock.lock()
+        let recent = samples
+        timingLock.unlock()
+        let now = machContinuousUs()
+        return recent.compactMap { sample -> [UInt64]? in
+            guard now >= sample.start, now - sample.start < 2_000_000 else { return nil }
+            return [sample.pts, now - sample.start]
+        }
+    }
+    private var targetFrameRate: Int = 30
+    private var nextDueUs: UInt64 = 0
+
+    var shouldRender: (() -> Bool)?
+    var onCaptureFailure: (() -> Void)?
     var onPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
 
     private typealias RenderDisplayFn = @convention(c) (
         UInt32, CFString?, IOSurfaceRef?, Int32, Int32
     ) -> Int32
-    private typealias DirtyCountFn = @convention(c) (UInt32) -> UInt64
 
     init(width: Int, height: Int) {
         self.width = max(2, width - (width % 2))
@@ -63,7 +73,7 @@ final class DisplayCapture: NSObject {
         nextDueUs = 0
     }
 
-    /// 关键帧 / 护栏后强制出一帧（绕过 dirty-skip）
+    /// 关键帧 / 护栏后强制出一帧（绕过采集限帧）
     func requestForceFrame() {
         forceFrame = true
     }
@@ -74,7 +84,12 @@ final class DisplayCapture: NSObject {
             if self.pool == nil { _ = self.preparePool() }
             self.isActive = true
             self.wantsFrames = true
-            if !keepTimeline { self.frameIndex = 0 }
+            if !keepTimeline {
+                self.frameIndex = 0
+                self.timingLock.lock()
+                self.samples.removeAll(keepingCapacity: true)
+                self.timingLock.unlock()
+            }
             self.nextDueUs = 0
             self.forceFrame = true
             let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -111,8 +126,8 @@ final class DisplayCapture: NSObject {
     func releasePixelBufferPool() {
         pool = nil
         NSLog(
-            "[Capture] releasePixelBufferPool poolBusy=%d unchanged=%d pacing=%d",
-            poolBusySkips, unchangedSkips, pacingSkips
+            "[Capture] releasePixelBufferPool poolBusy=%d pacing=%d",
+            poolBusySkips, pacingSkips
         )
     }
 
@@ -132,18 +147,20 @@ final class DisplayCapture: NSObject {
             return
         }
 
+        // Preserve PHB1 timing across omitted renders. A forced frame always wins.
+        if !forceFrame, shouldRender?() == false {
+            frameIndex += 1
+            nextDueUs = nowUs &+ intervalUs
+            return
+        }
+
         if backend == .direct, let renderDisplay {
-            if !forceFrame, shouldSkipUnchanged() {
-                unchangedSkips += 1
-                onCaptureSkip?(false)
-                return
-            }
             if let buffer = renderServerFrame(renderDisplay) {
                 acceptFrame(buffer, nowUs: nowUs, intervalUs: intervalUs)
                 return
             }
             failedFrames += 1
-            onCaptureSkip?(true)
+            onCaptureFailure?()
             if let demo = renderDemoFrame() {
                 acceptFrame(demo, nowUs: nowUs, intervalUs: intervalUs)
             }
@@ -154,7 +171,7 @@ final class DisplayCapture: NSObject {
             acceptFrame(demo, nowUs: nowUs, intervalUs: intervalUs)
         } else {
             failedFrames += 1
-            onCaptureSkip?(true)
+            onCaptureFailure?()
         }
     }
 
@@ -162,32 +179,13 @@ final class DisplayCapture: NSObject {
         forceFrame = false
         frameIndex += 1
         renderedFrames += 1
-        lastAcceptedUs = nowUs
         nextDueUs = nowUs &+ intervalUs
         let pts = CMTime(value: frameIndex, timescale: 60)
+        timingLock.lock()
+        if samples.count >= 8 { samples.removeFirst() }
+        samples.append((UInt64(pts.seconds * 1_000_000), nowUs))
+        timingLock.unlock()
         onPixelBuffer?(buffer, pts)
-    }
-
-    private func shouldSkipUnchanged() -> Bool {
-        guard let dirtyFrameCount else { return false }
-        // dirty 计数对部分全屏视频会滞后；超时仍出帧，避免大窗卡在 ~20fps
-        let nowUs = machContinuousUs()
-        let fps = UInt64(max(5, targetFrameRate))
-        let maxGapUs = 1_000_000 / fps
-        if lastAcceptedUs > 0, nowUs &- lastAcceptedUs >= maxGapUs {
-            return false
-        }
-        let cur = dirtyFrameCount(0)
-        if !hasDirtyCount {
-            hasDirtyCount = true
-            lastDirtyCount = cur
-            return false
-        }
-        if cur == lastDirtyCount {
-            return true
-        }
-        lastDirtyCount = cur
-        return false
     }
 
     private func machContinuousUs() -> UInt64 {
@@ -206,9 +204,6 @@ final class DisplayCapture: NSObject {
         }
         if let sym = dlsym(handle, "CARenderServerRenderDisplay") {
             renderDisplay = unsafeBitCast(sym, to: RenderDisplayFn.self)
-        }
-        if let sym = dlsym(handle, "CARenderServerGetDirtyFrameCount") {
-            dirtyFrameCount = unsafeBitCast(sym, to: DirtyCountFn.self)
         }
         if renderDisplay != nil {
             backend = .direct
@@ -326,3 +321,4 @@ final class DisplayCapture: NSObject {
         return buffer
     }
 }
+

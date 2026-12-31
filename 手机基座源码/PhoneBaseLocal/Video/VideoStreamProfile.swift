@@ -7,12 +7,12 @@ struct VideoStreamProfile: Hashable {
     var frameRate: Int
     var bitrateBps: Int
 
-    /// 对齐样板大窗：全分辨率 6Mbps@60；内存靠 MemoryGuard 临时降质，不永久砍默认。
+    /// 默认采用低内存档，避免投屏与游戏同时运行时触发系统内存回收。
     static let foregroundDefault = VideoStreamProfile(
         profile: "foreground",
-        maxDimension: 0,
-        frameRate: 60,
-        bitrateBps: 6_000_000
+        maxDimension: 720,
+        frameRate: 30,
+        bitrateBps: 3_000_000
     )
 
     var key: String {
@@ -23,6 +23,16 @@ struct VideoStreamProfile: Hashable {
     }
 
     var isWall: Bool { profile == "wall" }
+
+    func limitedForPressure(_ active: Bool) -> Self {
+        guard active else { return self }
+        var next = self
+        let edge = isWall ? 384 : 720
+        next.maxDimension = maxDimension == 0 ? edge : min(maxDimension, edge)
+        next.frameRate = min(frameRate, isWall ? 15 : 30)
+        next.bitrateBps = min(bitrateBps, isWall ? 1_500_000 : 3_000_000)
+        return next
+    }
 
     var bitrateMbps: Int { max(1, (bitrateBps + 500_000) / 1_000_000) }
 
@@ -35,18 +45,18 @@ struct VideoStreamProfile: Hashable {
                 next.maxDimension = clamp(dim, 128, 1280)
             }
             if let fps = Int(query["frameRate"] ?? ""), fps > 0 {
-                next.frameRate = clamp(fps, 5, 60)
+                next.frameRate = clamp(fps, 5, 30)
             }
             if let mbps = Double(query["bitrateMbps"] ?? "") {
-                next.bitrateBps = clamp(Int(mbps * 1_000_000), 400_000, 20_000_000)
+                next.bitrateBps = clamp(Int(mbps * 1_000_000), 400_000, 3_000_000)
             } else if let bps = Int(query["bitrateBps"] ?? "") {
-                next.bitrateBps = clamp(bps, 400_000, 20_000_000)
+                next.bitrateBps = clamp(bps, 400_000, 3_000_000)
             }
             return next
         }
         let dim = clamp(Int(query["maxDimension"] ?? "") ?? 384, 128, 1280)
         let fps = Int(query["frameRate"] ?? "") ?? 15
-        let frameRate = fps >= 20 ? 20 : 15
+        let frameRate = [5, 8, 10, 12].contains(fps) ? fps : (fps >= 20 ? 20 : 15)
         let bitrate: Int
         if let mbps = Double(query["bitrateMbps"] ?? "") {
             bitrate = Int(mbps * 1_000_000)
@@ -81,9 +91,9 @@ struct VideoStreamProfile: Hashable {
             next.frameRate = clamp(f, 5, 60)
         }
         if let mbps = numVal(json["bitrateMbps"]) {
-            next.bitrateBps = clamp(Int(mbps * 1_000_000), 400_000, 20_000_000)
+            next.bitrateBps = clamp(Int(mbps * 1_000_000), 400_000, 3_000_000)
         } else if let bps = intVal(json["bitrateBps"]) {
-            next.bitrateBps = clamp(bps, 400_000, 20_000_000)
+            next.bitrateBps = clamp(bps, 400_000, 3_000_000)
         }
         return next
     }
@@ -140,9 +150,9 @@ final class VideoSettingsStore {
     private var _defaults = VideoStreamProfile.foregroundDefault
     /// 0 = 自动（跟 frameRate）；>0 为用户请求值
     private var requestedFrameRate = 0
-    private var maxFrameRate = 60
+    private var maxFrameRate = 30
     private var minBitrateMbps = 1
-    private var maxBitrateMbps = 20
+    private var maxBitrateMbps = 3
     /// 1000 = 100%；发送背压时下调（对齐官方 networkBitratePermille）
     private var networkBitratePermille = 1000
     private var generation = 1
@@ -251,16 +261,7 @@ final class VideoSettingsStore {
     }
 
     private func effectiveProfileLocked() -> VideoStreamProfile {
-        var base = _defaults
-        if pressureTrimmed {
-            let dim = base.maxDimension == 0 ? 720 : min(base.maxDimension, 720)
-            base = VideoStreamProfile(
-                profile: "foreground",
-                maxDimension: dim,
-                frameRate: min(base.frameRate, 30),
-                bitrateBps: min(base.bitrateBps, 3_000_000)
-            )
-        }
+        let base = _defaults.limitedForPressure(pressureTrimmed)
         // 大窗不乘 networkBitratePermille：PC hub 已对浏览器背压丢帧。
         // 再压会把目标码率长期卡在约 0.64×（如 3Mbps→1.92Mbps）。
         // 墙流 ABR 仍在 FramePublisher.applyEffectiveBitrateToLanesLocked 里 ×permille。
@@ -292,3 +293,100 @@ final class VideoSettingsStore {
         min(hi, max(lo, v))
     }
 }
+
+// Both the display-link preflight and encoder use this same monotonic clock.
+// Only consumption advances it. Sleeping through unused ticks must never
+// impose a second frame-rate limit or consume credit for a failed capture.
+struct LaneFrameClock {
+    private var last: TimeInterval?
+    private var credit: TimeInterval = 0
+
+    mutating func consume(at now: TimeInterval, fps: Int) -> Bool {
+        let period = 1.0 / Double(max(5, fps))
+        let elapsed = max(0, now - (last ?? now))
+        last = now
+        credit = min(2 * period, credit + elapsed)
+        guard credit >= period else { return false }
+        credit -= period
+        return true
+    }
+
+    func canOmitCapture(at now: TimeInterval, profile: VideoStreamProfile,
+                        protectedUntil: TimeInterval, lastOutput: TimeInterval,
+                        lastDuplicate: TimeInterval, conserving: Bool) -> Bool {
+        guard profile.isWall, let last, now >= last, now >= protectedUntil,
+              lastOutput > 0, now - lastOutput < 1.5 else { return false }
+        // Leave one display tick of headroom for motion. Tighten only after
+        // an exact duplicate, never by lowering the requested output rate.
+        let quiet = lastDuplicate > 0 && now - lastDuplicate < 0.35
+        let lead = conserving && quiet ? 0.006 : 0.018
+        return credit + (now - last) + lead < 1.0 / Double(max(5, profile.frameRate))
+    }
+}
+
+// One instance per wall lane, accessed only on the serial encode queue.
+// Compare every visible byte, including small changes such as a caret or subtitle.
+struct WallIdleFilter {
+    private var reference: Data?
+    private var since: TimeInterval = 0
+    private var sent: TimeInterval = 0
+    private var probeAfter: TimeInterval = 0
+
+    mutating func resume(at now: TimeInterval) {
+        reference = nil
+        probeAfter = now + 0.5
+    }
+
+    func needsPixels(at now: TimeInterval) -> Bool { now >= probeAfter }
+
+    mutating func skip(_ pixels: UnsafeRawPointer, rowBytes: Int, stride: Int,
+                       height: Int, now: TimeInterval) -> Bool {
+        guard needsPixels(at: now) else { return false }
+        guard rowBytes > 0, rowBytes <= 768 * 4, height > 0, height <= 768,
+              stride >= rowBytes, stride <= 16384 else {
+            resume(at: now)
+            return false
+        }
+        let count = rowBytes * height
+        guard let previous = reference, previous.count == count else {
+            if stride == rowBytes {
+                reference = Data(bytes: pixels, count: count)
+                since = now
+                sent = now
+                return false
+            }
+            var snapshot = Data(count: count)
+            snapshot.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                for y in 0..<height {
+                    dst.baseAddress!.advanced(by: y * rowBytes)
+                        .copyMemory(from: pixels.advanced(by: y * stride), byteCount: rowBytes)
+                }
+            }
+            reference = snapshot
+            since = now
+            sent = now
+            return false
+        }
+        let same = previous.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Bool in
+            if stride == rowBytes { return memcmp(src.baseAddress!, pixels, count) == 0 }
+            for y in 0..<height {
+                if memcmp(src.baseAddress!.advanced(by: y * rowBytes),
+                          pixels.advanced(by: y * stride), rowBytes) != 0 { return false }
+            }
+            return true
+        }
+        guard same else {
+            // Do not repeatedly synchronize GPU surfaces during video or scrolling.
+            resume(at: now)
+            return false
+        }
+        let idle = now - since
+        let interval: TimeInterval = idle >= 10 ? 1 : idle >= 3 ? 0.5 : idle >= 1 ? 0.2 : 0
+        if now - sent < interval { return true }
+        sent = now
+        return false
+    }
+}
+
+
+

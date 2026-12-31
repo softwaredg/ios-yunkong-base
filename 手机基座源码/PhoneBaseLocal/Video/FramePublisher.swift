@@ -10,13 +10,21 @@ final class FramePublisher {
     private let encodeQueue = DispatchQueue(label: "cn.local.phonebase.publish.encode", qos: .userInteractive)
     private var clients: [Client] = []
     private var lanes: [String: Lane] = [:]
+    // Membership changes far less often than frames arrive. Protected by lock.
+    private var targetsByLane: [String: [Client]] = [:]
+    private var hasFocusClient = false
+    private var conserving = false
+    private var savedRenders = 0
+    private var thermalState = "unknown"
+    private var lowPowerMode = false
     // 使用单调时钟。所有诊断时间戳由 lock 保护。
     private var capturedCount = 0
     private var encodedCount = 0
     private var writtenCount = 0
     private var audienceEpoch = 0
     private var lastInput: TimeInterval = 0
-    private var lastStatic: TimeInterval = 0
+    private var duplicateSkips = 0
+    private var interactionUntil: TimeInterval = 0
     private var lastCaptureFailure: TimeInterval = 0
     private var frameSerial: Int64 = 0
     private var pendingEncode: (CVPixelBuffer, CMTime)?
@@ -61,12 +69,15 @@ final class FramePublisher {
     }
 
     private func refreshSessionSnapLocked() {
+        targetsByLane = Dictionary(grouping: clients, by: { $0.profile.key })
+        hasFocusClient = clients.contains { !$0.profile.isWall }
         snapClients = clients.count
         snapLanes = lanes.count
     }
 
     private final class Client {
         let session: WebSocketSession
+        let requested: VideoStreamProfile
         var profile: VideoStreamProfile
         /// 对齐官方 _dropUntilKeyframe：发送背压后只等关键帧，期间丢弃 delta
         var congested = false
@@ -79,6 +90,7 @@ final class FramePublisher {
         var healthySinceMs: UInt64 = 0
         init(session: WebSocketSession, profile: VideoStreamProfile) {
             self.session = session
+            self.requested = profile
             self.profile = profile
         }
     }
@@ -91,11 +103,35 @@ final class FramePublisher {
         var lastConfig: Data?
         var lastEmitSerial: Int64 = 0
         var lastRecovery: TimeInterval = -.infinity
+        // refreshUntil and skipCount are protected by the publisher lock.
+        var refreshUntil: TimeInterval = 0
+        var skipCount = 0
+        private var idle = WallIdleFilter()
+
+        // encodeQueue only. No publisher lock during GPU synchronization or comparison.
+        func skipDuplicate(_ buffer: CVPixelBuffer, at now: TimeInterval, bypass: Bool) -> Bool {
+            guard !bypass else { idle.resume(at: now); return false }
+            guard idle.needsPixels(at: now) else { return false }
+            guard encodeW <= 768, encodeH <= 768,
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                idle.resume(at: now)
+                return false
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                idle.resume(at: now)
+                return false
+            }
+            return idle.skip(base, rowBytes: encodeW * 4, stride: CVPixelBufferGetBytesPerRow(buffer),
+                             height: encodeH, now: now)
+        }
+
         var lastSubmit: TimeInterval = 0
         var lastEncoded: TimeInterval = 0
         /// 积分限帧：采集落在 (fps, 2·fps) 时，若用「距上次≥1/fps」会欠采样到 ~采集/2（37Hz→~20）
-        var emitCredit: Double = 0
-        var lastCreditAt: CFAbsoluteTime = 0
+        var clock = LaneFrameClock()
+        var lastDuplicate: TimeInterval = 0
         private(set) var started = false
         weak var owner: FramePublisher?
 
@@ -142,17 +178,20 @@ final class FramePublisher {
     }
 
     func attach(_ session: WebSocketSession, profile: VideoStreamProfile? = nil) {
-        let p = profile ?? VideoSettingsStore.shared.defaults
+        let requested = profile ?? VideoSettingsStore.shared.defaults
         lock.lock()
-        let client = Client(session: session, profile: p)
+        let client = Client(session: session, profile: requested)
+        let p = requested.limitedForPressure(VideoSettingsStore.shared.isPressureTrimmed)
+        client.profile = p
         if clients.isEmpty {
             audienceEpoch &+= 1
             lastInput = 0
             lastCaptureFailure = 0
-            lastStatic = 0
+            interactionUntil = 0
         }
         clients.append(client)
         let lane = ensureLaneLocked(p)
+        lane?.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
         refreshSessionSnapLocked()
         let n = clients.count
         let cfg = lane?.lastConfig
@@ -207,11 +246,57 @@ final class FramePublisher {
         if !online {
             for lane in lanes.values {
                 lane.lastConfig = nil
+                lane.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
                 lane.encoder.resetConfigFlag()
             }
         }
         lock.unlock()
         copy.forEach { _ = $0.session.sendText(json) }
+    }
+
+    // Called from the existing health timer, never from the frame hot path.
+    func samplePowerState() {
+        let process = ProcessInfo.processInfo
+        let state: String
+        switch process.thermalState {
+        case .nominal: state = "nominal"
+        case .fair: state = "fair"
+        case .serious: state = "serious"
+        case .critical: state = "critical"
+        @unknown default: state = "unknown"
+        }
+        let lowPower = process.isLowPowerModeEnabled
+        guard lock.`try`() else { return }
+        thermalState = state
+        lowPowerMode = lowPower
+        conserving = lowPower || state == "serious" || state == "critical"
+        lock.unlock()
+    }
+
+    var captureSavings: [String: Any] {
+        guard lock.`try`() else { return ["busy": true] }
+        defer { lock.unlock() }
+        return ["thermalState": thermalState, "lowPowerMode": lowPowerMode,
+                "savedRenders": savedRenders, "conserving": conserving]
+    }
+
+    // Main thread: never wait on the encoder. A busy or changing stream
+    // falls back to the original capture path.
+    func shouldRender() -> Bool {
+        guard lock.`try`() else { return true }
+        defer { lock.unlock() }
+        if clients.isEmpty { return false }
+        guard !hasFocusClient, !encodeScheduled, !targetsByLane.isEmpty else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        for key in targetsByLane.keys {
+            guard let lane = lanes[key],
+                  lane.clock.canOmitCapture(at: now, profile: lane.profile,
+                      protectedUntil: max(interactionUntil, lane.refreshUntil),
+                      lastOutput: lane.lastEncoded, lastDuplicate: lane.lastDuplicate,
+                      conserving: conserving) else { return true }
+        }
+        savedRenders &+= 1
+        return false
     }
 
     func encode(buffer: CVPixelBuffer, presentationTime: CMTime) {
@@ -228,73 +313,88 @@ final class FramePublisher {
     }
 
     private func drainEncode() {
-        while true {
-            lock.lock()
-            guard let pending = pendingEncode else {
-                encodeScheduled = false
-                lock.unlock()
-                return
-            }
-            pendingEncode = nil
-            frameSerial += 1
-            let serial = frameSerial
-            noteInputFrameLocked()
-            let active = Dictionary(grouping: clients, by: { $0.profile.key })
-            var work: [Lane] = []
-            var toStart: [Lane] = []
-            for (key, group) in active {
-                let existed = lanes[key] != nil
-                guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
-                if !existed { toStart.append(lane) }
-                let fps = max(5, lane.profile.frameRate)
-                let period = 1.0 / Double(fps)
-                let now = CFAbsoluteTimeGetCurrent()
-                if lane.lastCreditAt == 0 { lane.lastCreditAt = now }
-                lane.emitCredit += now - lane.lastCreditAt
-                lane.lastCreditAt = now
-                // 暂停后别一次补太多
-                if lane.emitCredit > period * 2 { lane.emitCredit = period * 2 }
-                if lane.emitCredit >= period {
-                    lane.emitCredit -= period
-                    lane.lastEmitSerial = serial
-                    work.append(lane)
-                }
-            }
-            // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
-            var toPark: [Lane] = []
-            if work.contains(where: { !$0.profile.isWall }) {
-                toPark = lanes.values.filter { $0.profile.isWall && $0.started }
-                work = work.filter { !$0.profile.isWall }
-            } else {
-                // 仅墙：仍优先稳定出帧顺序
-                work.sort { $0.profile.key < $1.profile.key }
-            }
+        while autoreleasepool(invoking: { self.drainOneFrame() }) {}
+    }
+
+    private func drainOneFrame() -> Bool {
+        lock.lock()
+        guard let pending = pendingEncode else {
+            encodeScheduled = false
             lock.unlock()
-
-            // start 必须在 unlock 之后，否则 VT 回调抢锁死锁 → /api/info 永久卡住
-            toPark.forEach { $0.parkEncoder() }
-            toStart.forEach { $0.startIfNeeded() }
-            work.forEach { $0.startIfNeeded() }
-
-            let buffer = pending.0
-            let presentationTime = pending.1
-            for lane in work {
-                let buf: CVPixelBuffer
-                if CVPixelBufferGetWidth(buffer) == lane.encodeW,
-                   CVPixelBufferGetHeight(buffer) == lane.encodeH
-                {
-                    buf = buffer
-                } else if let scaled = PixelBufferScaler.scale(buffer, width: lane.encodeW, height: lane.encodeH) {
-                    buf = scaled
-                } else {
-                    continue
-                }
-                lock.lock()
-                lane.lastSubmit = ProcessInfo.processInfo.systemUptime
-                lock.unlock()
-                lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
+            return false
+        }
+        pendingEncode = nil
+        frameSerial += 1
+        let serial = frameSerial
+        noteInputFrameLocked()
+        let active = targetsByLane
+        let hasFocus = hasFocusClient
+        var work: [Lane] = []
+        var toStart: [Lane] = []
+        for (key, group) in active {
+            let existed = lanes[key] != nil
+            guard let lane = lanes[key] ?? ensureLaneLocked(group[0].profile) else { continue }
+            if !existed { toStart.append(lane) }
+            if lane.clock.consume(at: ProcessInfo.processInfo.systemUptime, fps: lane.profile.frameRate) {
+                lane.lastEmitSerial = serial
+                work.append(lane)
             }
         }
+        // 有大窗时停编墙流：双路 VT/缩放会把 30fps 拖到 ~20（LAN 直连时墙+大窗会同时挂上 tipa）
+        var toPark: [Lane] = []
+        if work.contains(where: { !$0.profile.isWall }) {
+            toPark = lanes.values.filter { $0.profile.isWall && $0.started }
+            work = work.filter { !$0.profile.isWall }
+        } else {
+            // 仅墙：仍优先稳定出帧顺序
+            work.sort { $0.profile.key < $1.profile.key }
+        }
+        lock.unlock()
+
+        // start 必须在 unlock 之后，否则 VT 回调抢锁死锁 → /api/info 永久卡住
+        toPark.forEach { $0.parkEncoder() }
+        toStart.forEach { $0.startIfNeeded() }
+        work.forEach { $0.startIfNeeded() }
+
+        let buffer = pending.0
+        let presentationTime = pending.1
+        for lane in work {
+            let buf: CVPixelBuffer
+            if CVPixelBufferGetWidth(buffer) == lane.encodeW,
+               CVPixelBufferGetHeight(buffer) == lane.encodeH
+            {
+                buf = buffer
+            } else if let scaled = PixelBufferScaler.scale(buffer, width: lane.encodeW, height: lane.encodeH) {
+                buf = scaled
+            } else {
+                continue
+            }
+            if lane.profile.isWall {
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.lock()
+                let bypass = hasFocus || now < interactionUntil || now < lane.refreshUntil
+                    || lane.lastEncoded == 0 || now - lane.lastSubmit > 1.5
+                lock.unlock()
+                if lane.skipDuplicate(buf, at: now, bypass: bypass) {
+                    lock.lock()
+                    let stillIdle = now >= interactionUntil && now >= lane.refreshUntil
+                    if stillIdle {
+                        lane.lastDuplicate = now
+                        lane.skipCount &+= 1
+                        duplicateSkips &+= 1
+                    }
+                    lock.unlock()
+                    if stillIdle { continue }
+                }
+            }
+            lock.lock()
+            // A changed frame or a heartbeat ends the tighter idle window.
+            lane.lastDuplicate = 0
+            lane.lastSubmit = ProcessInfo.processInfo.systemUptime
+            lock.unlock()
+            lane.encoder.encode(buffer: buf, presentationTime: presentationTime)
+        }
+        return true
     }
 
     private func noteInputFrameLocked() {
@@ -321,6 +421,8 @@ final class FramePublisher {
         } else {
             targets = Array(lanes.values)
         }
+        let until = ProcessInfo.processInfo.systemUptime + 1
+        targets.forEach { $0.refreshUntil = until }
         lock.unlock()
         targets.forEach { $0.encoder.forceKeyFrame() }
     }
@@ -404,11 +506,24 @@ final class FramePublisher {
         if dropped { requestKeyframe() }
     }
 
-    func noteCaptureSkip(failed: Bool) {
+    var unchangedSkips: Int {
+        guard lock.`try`() else { return 0 }
+        defer { lock.unlock() }
+        return duplicateSkips
+    }
+
+    func noteInteraction() {
+        // Touch delivery must never wait for video. Changed pixels also wake the stream.
+        guard lock.`try`() else { return }
+        interactionUntil = ProcessInfo.processInfo.systemUptime + 1
+        lock.unlock()
+    }
+
+    func noteCaptureFailure() {
         guard lock.`try`() else { return }
         defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
-        if failed { lastCaptureFailure = now } else { lastStatic = now }
+        lastCaptureFailure = now
     }
 
     /// 仅当同一批观众仍在且该路持续有输入、无输出时，才重建该路。
@@ -428,16 +543,20 @@ final class FramePublisher {
                   !(lane.profile.isWall && self.clients.contains(where: { !$0.profile.isWall })),
                   t - lane.lastSubmit < 5, t - lane.lastEncoded >= 5 else { return false }
             lane.lastConfig = nil
+            lane.refreshUntil = t + 1
             onAttempt()
             return true
         }
     }
 
     // sendBinary 成功只代表本机套接字写完，无法证明电脑已解码。
-    var videoHealth: [String: Any] {
-        guard lock.`try`() else { return ["state": "busy"] }
+    // capturing=false（capture=off）时不得报 capture-stalled：无客户端或主动关采集都是预期空闲。
+    func videoHealth(capturing: Bool = true) -> [String: Any] {
+        guard lock.`try`() else { return ["state": "busy", "clients": 0, "capturing": capturing] }
         defer { lock.unlock() }
-        guard !clients.isEmpty else { return ["state": "idle", "clients": 0] }
+        guard !clients.isEmpty else {
+            return ["state": "idle", "clients": 0, "capturing": capturing]
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let focus = clients.contains { !$0.profile.isWall }
         var streams: [[String: Any]] = []
@@ -450,9 +569,10 @@ final class FramePublisher {
             func recent(_ t: TimeInterval) -> Bool { t >= client.attachedAt && now - t < 5 }
             let state: String
             if focus && client.profile.isWall { state = "parked" }
+            else if !capturing { state = "idle" }
             else if now - client.attachedAt < 5 && client.lastWrite == 0 { state = "starting" }
             else if recent(lastCaptureFailure) && lastCaptureFailure >= lastInput - 0.1 { state = "capture-errors" }
-            else if !recent(lastInput) { state = recent(lastStatic) ? "unchanged" : "capture-stalled" }
+            else if !recent(lastInput) { state = "capture-stalled" }
             else if !recent(lane?.lastSubmit ?? 0) { state = "encoder-input-stalled" }
             else if !recent(lane?.lastEncoded ?? 0) { state = "encoder-output-stalled" }
             else if !recent(client.lastWrite) { state = "send-stalled" }
@@ -461,25 +581,29 @@ final class FramePublisher {
             states.insert(state)
             streams.append([
                 "lane": client.profile.key, "state": state, "congested": client.congested,
+                "duplicateSkips": lane?.skipCount ?? 0,
                 "captureAgeMs": age(lastInput), "submitAgeMs": age(lane?.lastSubmit ?? 0),
                 "encodedAgeMs": age(lane?.lastEncoded ?? 0), "writeAgeMs": age(client.lastWrite)
             ])
         }
         return ["state": states.sorted().joined(separator: ","), "clients": clients.count, "streams": streams,
-                "epoch": audienceEpoch, "captured": capturedCount, "encoded": encodedCount, "written": writtenCount]
+                "epoch": audienceEpoch, "captured": capturedCount, "encoded": encodedCount, "written": writtenCount,
+                "capturing": capturing]
     }
+
+    var videoHealth: [String: Any] { videoHealth(capturing: true) }
 
     func applyDefaultsFromSettings() {
         let d = VideoSettingsStore.shared.defaults
         lock.lock()
         var needRecycle = false
-        for c in clients where !c.profile.isWall {
-            if c.profile.key != d.key { needRecycle = true }
-            c.profile = d
+        let pressure = VideoSettingsStore.shared.isPressureTrimmed
+        for c in clients {
+            let next = c.requested.isWall ? c.requested.limitedForPressure(pressure) : d.limitedForPressure(pressure)
+            if c.profile.key != next.key { needRecycle = true }
+            c.profile = next
         }
-        for lane in lanes.values where !lane.profile.isWall {
-            if lane.profile.key != d.key { needRecycle = true }
-        }
+        if needRecycle { refreshSessionSnapLocked() }
         lock.unlock()
         // 参数未变则不重建编码器（避免画质风暴）
         if needRecycle {
@@ -554,6 +678,7 @@ final class FramePublisher {
         let waitMs: UInt64 = client.profile.isWall ? 2000 : 1000
         guard urgent || nowMs &- client.lastKeyRequestMs >= waitMs else { return }
         client.lastKeyRequestMs = nowMs
+        lane?.refreshUntil = ProcessInfo.processInfo.systemUptime + 1
         lane?.encoder.forceKeyFrame()
     }
 
@@ -584,7 +709,7 @@ final class FramePublisher {
 
     private func broadcastConfig(_ avcC: Data, laneKey: String) {
         lock.lock()
-        let targets = clients.filter { $0.profile.key == laneKey }
+        let targets = targetsByLane[laneKey] ?? []
         lock.unlock()
         let packet = PHB1.packet(flags: .configuration, timestampUs: 0, payload: avcC)
         for c in targets {
@@ -596,7 +721,7 @@ final class FramePublisher {
         onTimestampUs?(timestampUs)
         let packet = PHB1.packet(flags: keyframe ? .keyframe : .delta, timestampUs: timestampUs, payload: avcc)
         lock.lock()
-        let targets = clients.filter { $0.profile.key == laneKey }
+        let targets = targetsByLane[laneKey] ?? []
         let lane = lanes[laneKey]
         encodedCount &+= 1
         lane?.lastEncoded = ProcessInfo.processInfo.systemUptime
@@ -642,6 +767,9 @@ enum PixelBufferScaler {
     /// 按尺寸复用池，避免每帧 CVPixelBufferCreate 顶高 phys_footprint
     private static var pools: [Int64: CVPixelBufferPool] = [:]
 
+    // 重连、切换分辨率时不长期保留每种尺寸的 IOSurface。
+    private static var recentSizes: [Int64] = []
+
     static func scale(_ src: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
         let w = max(2, width - (width % 2))
         let h = max(2, height - (height % 2))
@@ -660,8 +788,12 @@ enum PixelBufferScaler {
     /// 空闲停采时丢掉缩放池。不重建 CIContext（每分钟 new Metal 上下文会顶 footprint）。
     static func releasePools() {
         lock.lock()
+        guard !pools.isEmpty else { lock.unlock(); return }
         pools.removeAll(keepingCapacity: false)
+        recentSizes.removeAll()
+        let context = ci
         lock.unlock()
+        context.clearCaches()
     }
 
     private static func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
@@ -685,6 +817,11 @@ enum PixelBufferScaler {
                 pools[key] = created
                 pool = created
             }
+        }
+        if pool != nil {
+            recentSizes.removeAll { $0 == key }
+            recentSizes.append(key)
+            if recentSizes.count > 3 { pools.removeValue(forKey: recentSizes.removeFirst()) }
         }
         let use = pool
         lock.unlock()

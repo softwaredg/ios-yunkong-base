@@ -35,10 +35,8 @@ enum PortOccupancy {
                 // Helper 绝不能杀掉拉起自己的主 UI
                 if ProcessRole.isHelper, parentPid > 1, p.pid == parentPid { return false }
                 if ProcessRole.isHelper {
-                    // Helper 只清其它 helper / 旧占端口的本产品僵尸，不杀主 UI 名（除非不是 parent）
-                    if isHelperBinary(p.name) { return true }
-                    if isLocalBase(p.name), p.pid != parentPid { return true }
-                    return false
+                    // 替身的父进程是旧 Helper，主 UI 仍负责守护，不能按旧实例清掉。
+                    return isHelperBinary(p.name)
                 }
                 // 主 UI：清其它主包僵尸与外来冲突；不杀服役中的 PhoneBaseHelper（常驻听口）
                 if isHelperBinary(p.name) { return false }
@@ -68,6 +66,12 @@ enum PortOccupancy {
         var out = Result()
         let selfPid = getpid()
         out.notes.append("selfPid=\(selfPid)")
+        // 后台重试不向其他监听者发 stop，也不按进程名清场。
+        // 暂时抢不到端口时由启动者复查健康状态并选择回退。
+        if ProcessRole.isHelper {
+            out.portFree = canBind(port: port)
+            return out
+        }
         out.occupantHint = probeOccupant(port: port)
 
         // 1) 让 Direct 助手自行停监听（若实现了该接口）
