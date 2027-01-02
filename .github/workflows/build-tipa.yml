@@ -8,7 +8,7 @@ on:
         required: false
         default: ""
   push:
-    branches: [main]
+    branches: [main, fix/helper-root-cleanup]
     paths:
       - "手机基座源码/**"
       - ".github/workflows/build-tipa.yml"
